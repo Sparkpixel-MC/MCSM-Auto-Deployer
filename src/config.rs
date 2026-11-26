@@ -333,6 +333,121 @@ impl TaskConfig {
     }
 }
 
+/// Single sign-on configuration. All fields are intentionally plain strings so
+/// a missing or placeholder value can be reported without making the whole
+/// configuration invalid at startup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SsoConfig {
+    pub enabled: bool,
+    pub protocol: String,
+    pub authorize_url: String,
+    pub token_url: String,
+    pub userinfo_url: String,
+    pub logout_url: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub redirect_uri: String,
+    pub scope: String,
+    pub session_ttl_seconds: u64,
+}
+
+impl Default for SsoConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            protocol: "oidc".to_string(),
+            authorize_url: String::new(),
+            token_url: String::new(),
+            userinfo_url: String::new(),
+            logout_url: String::new(),
+            client_id: String::new(),
+            client_secret: String::new(),
+            redirect_uri: String::new(),
+            scope: "openid profile".to_string(),
+            session_ttl_seconds: 3600,
+        }
+    }
+}
+
+impl SsoConfig {
+    pub fn is_configured(&self) -> bool {
+        self.enabled && self.missing_fields().is_empty()
+    }
+
+    /// Return field names only. Never return a configured value because this
+    /// list is rendered into the unauthenticated diagnostics page.
+    pub fn missing_fields(&self) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        if !self.enabled {
+            missing.push("enabled");
+        }
+        for (name, value, allow_placeholder) in [
+            ("protocol", &self.protocol, false),
+            ("authorize_url", &self.authorize_url, false),
+            ("token_url", &self.token_url, false),
+            ("userinfo_url", &self.userinfo_url, false),
+            ("logout_url", &self.logout_url, false),
+            ("client_id", &self.client_id, false),
+            ("client_secret", &self.client_secret, false),
+            ("redirect_uri", &self.redirect_uri, false),
+            ("scope", &self.scope, false),
+        ] {
+            if value.trim().is_empty() || (!allow_placeholder && is_placeholder(value)) {
+                missing.push(name);
+            }
+        }
+        if !matches!(self.protocol.as_str(), "oidc" | "oauth2") {
+            if !missing.contains(&"protocol") {
+                missing.push("protocol");
+            }
+        }
+        for (name, value) in [
+            ("authorize_url", &self.authorize_url),
+            ("token_url", &self.token_url),
+            ("userinfo_url", &self.userinfo_url),
+            ("logout_url", &self.logout_url),
+            ("redirect_uri", &self.redirect_uri),
+        ] {
+            if let Ok(url) = reqwest::Url::parse(value.trim()) {
+                if url.scheme() != "http" && url.scheme() != "https" {
+                    if !missing.contains(&name) {
+                        missing.push(name);
+                    }
+                }
+            } else if !missing.contains(&name) {
+                missing.push(name);
+            }
+        }
+        missing
+    }
+
+    pub fn normalized(mut self) -> Self {
+        self.protocol = self.protocol.trim().to_ascii_lowercase();
+        self.authorize_url = self.authorize_url.trim().to_string();
+        self.token_url = self.token_url.trim().to_string();
+        self.userinfo_url = self.userinfo_url.trim().to_string();
+        self.logout_url = self.logout_url.trim().to_string();
+        self.client_id = self.client_id.trim().to_string();
+        self.client_secret = self.client_secret.trim().to_string();
+        self.redirect_uri = self.redirect_uri.trim().to_string();
+        self.scope = self.scope.trim().to_string();
+        if self.session_ttl_seconds == 0 {
+            self.session_ttl_seconds = 3600;
+        }
+        self.session_ttl_seconds = self.session_ttl_seconds.clamp(60, 604_800);
+        self
+    }
+}
+
+fn is_placeholder(value: &str) -> bool {
+    let value = value.trim();
+    value.starts_with("YOUR_")
+        || value.contains("YOUR_")
+        || value.contains("your-host")
+        || value.contains("sso.example.com")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -341,6 +456,8 @@ pub struct Config {
     pub github: GithubConfig,
     #[serde(default)]
     pub providers: ProvidersConfig,
+    #[serde(default)]
+    pub sso: SsoConfig,
     pub tasks: Vec<TaskConfig>,
 }
 
@@ -351,6 +468,7 @@ impl Default for Config {
             mcsm: McsmConfig::default(),
             github: GithubConfig::default(),
             providers: ProvidersConfig::default(),
+            sso: SsoConfig::default(),
             tasks: Vec::new(),
         }
     }
@@ -440,6 +558,7 @@ impl Config {
         if self.providers.user_agent.trim().is_empty() {
             self.providers.user_agent = default_user_agent();
         }
+        self.sso = self.sso.clone().normalized();
 
         let mut used_ids = std::collections::HashSet::new();
         for task in &mut self.tasks {
@@ -737,6 +856,32 @@ restart = true
             }
             Err(error) => assert!(false, "legacy config parse failed: {error}"),
         }
+    }
+
+    #[test]
+    fn sso_configuration_detects_placeholders_and_missing_fields() {
+        let mut sso = SsoConfig::default();
+        assert!(!sso.is_configured());
+        assert!(sso.missing_fields().contains(&"enabled"));
+
+        sso = SsoConfig {
+            enabled: true,
+            protocol: "oauth2".to_string(),
+            authorize_url: "https://id.example.org/authorize".to_string(),
+            token_url: "https://id.example.org/token".to_string(),
+            userinfo_url: "https://id.example.org/userinfo".to_string(),
+            logout_url: "https://id.example.org/logout".to_string(),
+            client_id: "client-id".to_string(),
+            client_secret: "client-secret".to_string(),
+            redirect_uri: "https://app.example.org/auth/callback".to_string(),
+            scope: "openid profile".to_string(),
+            session_ttl_seconds: 3600,
+        };
+        assert!(sso.is_configured());
+
+        sso.client_id = "YOUR_CLIENT_ID".to_string();
+        assert!(!sso.is_configured());
+        assert!(sso.missing_fields().contains(&"client_id"));
     }
 
     #[test]

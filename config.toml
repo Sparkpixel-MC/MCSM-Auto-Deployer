@@ -80,3 +80,22 @@ mcsm_target_path = "/mods/"
 restart = true
 cleanup_old = true
 cleanup_regex = '^fabric-api-.*\.jar$'
+
+# =============================================================================
+# 单点登录（SSO）
+# 启用前必须替换所有占位符；未配置时控制台不会放行任何受保护请求。
+# 当前实现支持 OAuth 2.0 / OIDC 授权码流程。
+# =============================================================================
+[sso]
+enabled = false
+protocol = "oidc"
+authorize_url = "https://sso.example.com/authorize"
+token_url = "https://sso.example.com/token"
+userinfo_url = "https://sso.example.com/userinfo"
+logout_url = "https://sso.example.com/logout"
+client_id = "YOUR_CLIENT_ID"
+client_secret = "YOUR_CLIENT_SECRET"
+redirect_uri = "https://your-host/auth/callback"
+scope = "openid profile"
+session_ttl_seconds = 3600
+

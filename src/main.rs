@@ -1,6 +1,7 @@
 //! MCSM-Auto-Deployer — single-binary Rust deployment service.
 
 mod api;
+mod auth;
 mod config;
 mod engine;
 mod github;
@@ -11,7 +12,7 @@ mod state;
 mod web;
 
 use anyhow::{bail, Context, Result};
-use axum::Router;
+use axum::{middleware, Router};
 use config::Config;
 use engine::Engine;
 use logs::{LogBus, LogLayer};
@@ -44,8 +45,13 @@ async fn main() -> Result<()> {
     engine.spawn_restart_scheduler();
 
     let app = Router::new()
+        .merge(auth::router())
         .nest("/api", api::router())
         .fallback(web::static_handler)
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            auth::require_sso,
+        ))
         .with_state(Arc::clone(&state));
 
     let listener = TcpListener::bind(&config.server.bind)
@@ -91,6 +97,13 @@ fn warn_about_placeholders(config: &Config) {
     }
     if config.tasks.is_empty() {
         tracing::warn!("当前没有任何更新任务，请点击右下角 + 新建任务");
+    }
+    let missing_sso = config.sso.missing_fields();
+    if !missing_sso.is_empty() {
+        tracing::warn!(
+            fields = ?missing_sso,
+            "SSO 配置不完整；受保护页面和 API 将返回 403。请在 config.toml 的 [sso] 段补全（不会记录字段值）"
+        );
     }
     let placeholder_tasks = config
         .tasks

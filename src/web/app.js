@@ -1651,6 +1651,7 @@
         spiget_base: config.providers.spiget_base,
         user_agent: config.providers.user_agent
       },
+      sso: config.sso || {},
       tasks: config.tasks || []
     };
     saveSettings(payload);
@@ -1704,6 +1705,7 @@
         spiget_base: config.providers.spiget_base,
         user_agent: config.providers.user_agent
       },
+      sso: config.sso || {},
       tasks: tasks
     };
   }

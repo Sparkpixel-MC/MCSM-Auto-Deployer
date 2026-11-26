@@ -159,6 +159,9 @@ async fn post_config(
     if updated.providers.curseforge_api_key.trim().is_empty() {
         updated.providers.curseforge_api_key = old.providers.curseforge_api_key.clone();
     }
+    if updated.sso.client_secret.trim().is_empty() {
+        updated.sso.client_secret = old.sso.client_secret.clone();
+    }
     updated.normalize();
     updated
         .validate()
@@ -230,6 +233,16 @@ fn build_config_response(state: &AppState, config: &Config) -> Result<ConfigResp
             "curseforge_api_key".to_string(),
             Value::String(String::new()),
         );
+    }
+    if let Some(sso) = value.get_mut("sso").and_then(Value::as_object_mut) {
+        let configured = !sso
+            .get("client_secret")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .is_empty();
+        sso.insert("client_secret_set".to_string(), Value::Bool(configured));
+        sso.insert("client_secret".to_string(), Value::String(String::new()));
     }
     Ok(ConfigResponse {
         config: value,

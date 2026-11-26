@@ -1,6 +1,7 @@
 //! Shared application state. All API handlers and background jobs receive an
 //! Arc<AppState>; mutable sections are protected by RwLocks.
 
+use crate::auth::AuthState;
 use crate::config::{Config, RestartMode, TaskConfig};
 use crate::logs::{now_ms, LogBus};
 use crate::sources::SourceManager;
@@ -326,6 +327,7 @@ pub struct AppState {
     pub config_path: PathBuf,
     pub state_path: PathBuf,
     pub logs: Arc<LogBus>,
+    pub auth: AuthState,
     pub sources: SourceManager,
     pub started_at: Instant,
     pub started_at_ms: u64,
@@ -362,6 +364,7 @@ impl AppState {
             config_path,
             state_path,
             logs,
+            auth: AuthState::default(),
             sources,
             started_at: Instant::now(),
             started_at_ms: now,

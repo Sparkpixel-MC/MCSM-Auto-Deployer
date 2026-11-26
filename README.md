@@ -24,6 +24,7 @@
 - 定时统一重启：指定未来时间，到达时间后执行 `restart` 或 `stop → 等待停止 → 启动`。计划持久化，面板重启后仍会继续。
 - 单任务仍支持直接重启、「停止 → 等待停止 → 启动」两种即时策略。
 - 配置热更新、任务增删改、立即检查、立即更新、实时 SSE 日志。
+- **单点登录（SSO）**：OAuth 2.0 / OIDC 授权码登录，无本地账号体系；未认证请求统一 403，未配置时显示 M3 配置提示页。
 - Material Design 3 深色大屏：M3 色调表面、角色色板、形状/动效令牌、状态层、Assist Chip、FAB、Dialog、Snackbar。
 
 ## 界面
@@ -71,6 +72,12 @@ scripts/run-windows.ps1                Windows 本地构建辅助脚本
 scripts/run-windows.cmd                Windows 一键启动入口
 
 src/
+├── auth/             SSO 路由、会话、OAuth/OIDC 客户端、M3 认证页面
+│   ├── mod.rs
+│   ├── middleware.rs
+│   ├── pages.rs
+│   ├── session.rs
+│   └── sso_client.rs
 ├── main.rs           启动、日志、Axum、优雅退出
 ├── config.rs         配置模型、校验、归一化
 ├── state.rs          Arc<AppState>、任务运行时状态、持久化
@@ -108,6 +115,8 @@ src/
 - `mcsm.api_key`
 - 每个任务的 `mcsm_daemon_id`
 - 每个任务的 `mcsm_instance_uuid`
+
+如需启用单点登录，还必须填写文件末尾的 `[sso]` 段并将 `enabled = true`；未配置时首页显示配置提示页，API 返回 403。
 
 没有 Node/Python 要求，编辑 TOML 即可：
 
@@ -362,6 +371,19 @@ curseforge_api_key = ""          # CurseForge 来源必填
 spiget_base = "https://api.spiget.org/v2"
 user_agent = "MCSM-Auto-Deployer/1.0.0"
 
+[sso]
+enabled = false
+protocol = "oidc"                # oidc | oauth2
+authorize_url = "https://sso.example.com/authorize"
+token_url = "https://sso.example.com/token"
+userinfo_url = "https://sso.example.com/userinfo"
+logout_url = "https://sso.example.com/logout"
+client_id = "YOUR_CLIENT_ID"
+client_secret = "YOUR_CLIENT_SECRET"
+redirect_uri = "https://your-host/auth/callback"
+scope = "openid profile"
+session_ttl_seconds = 3600
+
 [[tasks]]
 id = "lophine-core"              # 可省略，程序会从 name 生成稳定 slug
 name = "Lophine 服务端核心"
@@ -392,6 +414,48 @@ restart = true
 cleanup_old = true
 cleanup_regex = '^EssentialsX-.*\.jar$'
 ```
+
+### 单点登录（SSO）
+
+本项目没有本地账号、密码表单或注册入口，认证全部委托给外部 OAuth 2.0 / OIDC 提供方。
+
+#### 行为
+
+- 未认证访问 `/`：SSO 配置完整时显示「正在尝试连接单点登录」过渡页，并自动跳转 `/auth/login`；配置缺失时显示「单点登录尚未配置」提示页（HTTP 200）。
+- 未认证访问其他页面：返回 M3 风格 403 页面，不会自动重定向。
+- 未认证访问 `/api/*`：返回 403 JSON，例如：
+
+```json
+{"error":"未通过单点登录认证","code":"sso_required"}
+```
+
+- SSO 未配置时 API 返回：
+
+```json
+{"error":"单点登录尚未配置","code":"sso_not_configured"}
+```
+
+- 回调失败、用户取消、Token/UserInfo 错误：显示 M3 风格失败页，可点击「重试」。
+- 会话有效期由 `session_ttl_seconds` 控制；会话保存在进程内存中，使用 HttpOnly + SameSite=Lax Cookie，HTTPS（或 `X-Forwarded-Proto: https`）时附加 Secure。
+- `/auth/logout` 清除本地会话，并按配置跳转 `logout_url`。
+
+#### 配置要求
+
+1. 将 `enabled` 改为 `true`。
+2. 填写 `authorize_url`、`token_url`、`userinfo_url`、`logout_url`、`client_id`、`client_secret`。
+3. `redirect_uri` 必须与 SSO 后台登记的回调地址完全一致，例如 `https://your-host/auth/callback`。
+4. `scope` 至少包含提供方要求的范围；OIDC 通常使用 `openid profile`。
+5. 所有 `YOUR_*`、`your-host`、`sso.example.com` 等占位值都视为未配置，会显示配置提示页。
+
+启动时会以 `WARN` 输出缺失字段名（不输出字段值）；运行期每次发起登录、回调和入口请求都会重新校验配置。手工修改 `config.toml` 后需要重启进程；如果通过受保护的 `POST /api/config` 热更新，则可直接刷新恢复。
+
+#### 当前实现边界（待确认）
+
+- 当前支持 **OAuth 2.0 / OIDC 授权码流程**；CAS、SAML 未实现，配置为这些协议时会显示未配置/失败页。
+- 用户标识优先读取 UserInfo 的 `sub`，其次 `preferred_username`、`email`、`name`；未做提供方专属字段映射。
+- 未在本地校验 OIDC `id_token` 签名，认证结果以 Token + UserInfo 端点为准；如提供方要求严格 ID Token 校验，需要按提供方文档补充。
+- 未实现 PKCE、OIDC discovery 或提供方专属登出回调参数；`logout_url` 按配置原样跳转。以上属于文档未明确的「待确认」项。
+- 会话为单进程内存存储。多实例部署需要粘性会话或共享会话存储，否则同一用户可能随机遇到 403；当前版本不支持多实例共享会话。
 
 ### 目标路径语义
 
@@ -475,7 +539,7 @@ asset_regex = '^fabric-api-.*\.jar$'
 | --- | --- | --- |
 | GET | `/api/health` | 健康检查 |
 | GET | `/api/status` | 系统信息 + 所有任务运行时状态 |
-| GET | `/api/config` | 配置（密钥脱敏为 `""`，并带 `api_key_set` / `token_set` / `curseforge_api_key_set`） |
+| GET | `/api/config` | 配置（密钥脱敏为 `""`，并带 `api_key_set` / `token_set` / `curseforge_api_key_set` / `client_secret_set`） |
 | POST | `/api/config` | 热更新配置，写回 TOML；空密钥表示保留原密钥 |
 | POST | `/api/check-all` | 全局检查（异步，202 语义） |
 | POST | `/api/batch/update` | 批量部署，body 必含 `task_ids`、`restart_at`（Unix ms），可选 `restart_mode` |
@@ -487,6 +551,8 @@ asset_regex = '^fabric-api-.*\.jar$'
 | GET | `/api/logs/stream` | SSE 日志流 |
 
 所有耗时接口立即返回「已受理」，实际进度通过状态接口/SSE 观察；这保证关闭浏览器不会取消部署。
+
+所有 `/api/*` 路由都经过 SSO 中间件：无有效会话返回 403 JSON，不会跳转到 SSO；SSO 未配置时 `code` 为 `sso_not_configured`。
 
 ## MCSM 两步上传边界（实现说明）
 
@@ -526,11 +592,13 @@ file=@artifact.jar
 
 ## 安全建议
 
-- 控制台 **没有内置登录**，且 `POST /api/config` 能修改任务和访问凭据。生产环境请：
-  - 只监听 `127.0.0.1`，通过 Nginx / Caddy 加 Basic Auth 或 SSO；
-  - 防火墙限制 8080；
+- 控制台没有本地账号/密码登录，认证由外部 SSO 负责；`POST /api/config` 仍能修改任务和访问凭据。生产环境请：
+  - 启用并正确配置 SSO；
+  - 只监听 `127.0.0.1` 或通过 Nginx / Caddy 暴露；
+  - 防火墙限制端口；
   - 不把面板 API Key 暴露给公网。
 - 仓库中的 `config.toml` 只保存占位示例；真实配置请放在 `config.local.toml`（已被 `.gitignore` 忽略），并保持 `chmod 600`。
+- SSO 日志只记录缺失字段名或错误类型，不记录 client_secret、access_token 或 session id。
 - 如果密钥曾经进入 Git 历史，必须立即在对应平台轮换，并用 `git filter-repo` / BFG 清理历史；仅删除当前文件或加入 `.gitignore` 不能撤回历史中的密钥。
 - Web UI 从不接收真实密钥；GET 配置时密钥永远为空。
 - 建议使用最小权限的 MCSM 子账号 API Key，只授予目标实例的文件/实例权限。

@@ -241,6 +241,17 @@ pub fn failure_page(reason: &str) -> String {
     shell("单点登录失败", "SINGLE SIGN-ON", &body)
 }
 
+pub fn permission_denied_page() -> String {
+    shell(
+        "无权限访问",
+        "ACCESS DENIED",
+        r#"<div class="status-icon error" aria-hidden="true">403</div>
+<h1>当前 SSO 用户无权访问后台</h1>
+<p class="copy">你的身份已通过 SSO 认证，但用户标识不在与 <code>config.toml</code> 同级的 <code>authuser.json</code> 允许列表中，因此不能访问后台管理或修改任何配置。</p>
+<div class="actions"><a class="button" href="/auth/logout">退出当前账号</a></div>"#,
+    )
+}
+
 pub fn forbidden_page() -> String {
     shell(
         "访问被拒绝",

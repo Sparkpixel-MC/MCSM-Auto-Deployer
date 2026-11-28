@@ -37,6 +37,13 @@ async fn main() -> Result<()> {
         "MCSM-Auto-Deployer 正在启动"
     );
     warn_about_placeholders(&config);
+    let authuser_path = auth::authuser_path(&config_path);
+    if !authuser_path.exists() {
+        tracing::warn!(
+            path = %authuser_path.display(),
+            "authuser.json 不存在；即使 SSO 认证成功，所有用户也会收到 403"
+        );
+    }
 
     let state = AppState::new(config.clone(), config_path.clone(), Arc::clone(&log_bus))
         .context("初始化应用状态失败")?;

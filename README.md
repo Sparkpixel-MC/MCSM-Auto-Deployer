@@ -24,7 +24,7 @@
 - 定时统一重启：指定未来时间，到达时间后执行 `restart` 或 `stop → 等待停止 → 启动`。计划持久化，面板重启后仍会继续。
 - 单任务仍支持直接重启、「停止 → 等待停止 → 启动」两种即时策略。
 - 配置热更新、任务增删改、立即检查、立即更新、实时 SSE 日志。
-- **单点登录（SSO）**：OAuth 2.0 / OIDC 授权码登录，无本地账号体系；未认证请求统一 403，未配置时显示 M3 配置提示页。
+- **单点登录（SSO）**：OAuth 2.0 / OIDC 授权码登录，无本地账号体系；只有 `authuser.json` 中列出的 `sub` 才能访问后台，未认证/无权限请求统一 403。
 - Material Design 3 深色大屏：M3 色调表面、角色色板、形状/动效令牌、状态层、Assist Chip、FAB、Dialog、Snackbar。
 
 ## 界面
@@ -439,6 +439,40 @@ cleanup_regex = '^EssentialsX-.*\.jar$'
 - 会话有效期由 `session_ttl_seconds` 控制；会话保存在进程内存中，使用 HttpOnly + SameSite=Lax Cookie，HTTPS（或 `X-Forwarded-Proto: https`）时附加 Secure。
 - `/auth/logout` 清除本地会话，并按配置跳转 `logout_url`。
 
+#### 授权用户列表 `authuser.json`
+
+SSO 认证成功只代表身份有效；用户还必须出现在与 `config.toml` 同级的 `authuser.json` 中，才允许访问后台、调用 `/api/*` 和修改配置。
+
+支持两种格式：
+
+```json
+["user-sub-1", "user-sub-2"]
+```
+
+或带有可选显示名的对象格式：
+
+```json
+{
+  "users": [
+    "user-sub-1",
+    { "sub": "user-sub-2", "name": "User Two" }
+  ]
+}
+```
+
+- `sub` 必须与 UserInfo 返回的 `sub` 完全一致，区分大小写。
+- `name` 仅作说明，当前不参与鉴权。
+- 文件必须与启动参数 `--config` 使用的配置文件在同一目录；例如 `config.local.toml` 对应同目录的 `authuser.json`。
+- 文件缺失、JSON 无效或没有有效 `sub` 时，所有 SSO 用户都会被拒绝，不会降级放行。
+- 每次请求都会重新读取该文件，修改后无需重启或重新登录即可生效。
+- 无权限页面是 M3 风格 403；`/api/*` 返回 JSON：
+
+```json
+{"error":"当前 SSO 用户无权访问后台","code":"no_permission"}
+```
+
+- 建议设置文件权限为 `chmod 600 authuser.json`，不要提交到 Git（仓库已忽略该文件）。
+
 #### 配置要求
 
 1. 将 `enabled` 改为 `true`。
@@ -598,7 +632,8 @@ file=@artifact.jar
   - 防火墙限制端口；
   - 不把面板 API Key 暴露给公网。
 - 仓库中的 `config.toml` 只保存占位示例；真实配置请放在 `config.local.toml`（已被 `.gitignore` 忽略），并保持 `chmod 600`。
-- SSO 日志只记录缺失字段名或错误类型，不记录 client_secret、access_token 或 session id。
+- SSO 日志只记录缺失字段名或错误类型，不记录 client_secret、access_token、session id 或 user sub。
+- `authuser.json` 是本地访问控制文件，建议 `chmod 600` 并保持不提交；`sub` 不匹配与文件损坏都会拒绝访问。
 - 如果密钥曾经进入 Git 历史，必须立即在对应平台轮换，并用 `git filter-repo` / BFG 清理历史；仅删除当前文件或加入 `.gitignore` 不能撤回历史中的密钥。
 - Web UI 从不接收真实密钥；GET 配置时密钥永远为空。
 - 建议使用最小权限的 MCSM 子账号 API Key，只授予目标实例的文件/实例权限。

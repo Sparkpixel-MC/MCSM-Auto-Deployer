@@ -5,14 +5,16 @@
 //! authorization-code provider. Sessions live in memory and are addressed only
 //! by an HttpOnly cookie.
 
+mod authz;
 mod middleware;
 mod pages;
 mod session;
 mod sso_client;
 
 use crate::state::AppState;
+pub use authz::authuser_path;
 pub use middleware::require_sso;
-pub use pages::{forbidden_page, not_configured_page, transition_page};
+pub use pages::{forbidden_page, not_configured_page, permission_denied_page, transition_page};
 pub use session::AuthState;
 use sso_client::SsoClient;
 
@@ -62,8 +64,11 @@ async fn entry(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respon
             not_configured_page(&config.sso.missing_fields()),
         );
     }
-    if session_from_headers(&state, &headers).is_some() {
-        return crate::web::static_handler(Uri::from_static("/")).await;
+    if let Some(session) = session_from_headers(&state, &headers) {
+        if is_allowed(&state, &session).await {
+            return crate::web::static_handler(Uri::from_static("/")).await;
+        }
+        return page_response(StatusCode::FORBIDDEN, pages::permission_denied_page());
     }
     page_response(StatusCode::OK, transition_page())
 }
@@ -76,8 +81,11 @@ async fn login(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respon
             not_configured_page(&config.sso.missing_fields()),
         );
     }
-    if session_from_headers(&state, &headers).is_some() {
-        return Redirect::to("/").into_response();
+    if let Some(session) = session_from_headers(&state, &headers) {
+        if is_allowed(&state, &session).await {
+            return Redirect::to("/").into_response();
+        }
+        return page_response(StatusCode::FORBIDDEN, pages::permission_denied_page());
     }
     let pending_state = match state.auth.create_state() {
         Ok(state_id) => state_id,
@@ -193,6 +201,20 @@ async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
 fn session_from_headers(state: &AppState, headers: &HeaderMap) -> Option<session::AuthSession> {
     let session_id = session_id_from_headers(headers)?;
     state.auth.session(&session_id)
+}
+
+async fn is_allowed(state: &AppState, session: &session::AuthSession) -> bool {
+    match authz::is_allowed(&state.config_path, &session.subject).await {
+        Ok(allowed) => allowed,
+        Err(error) => {
+            tracing::warn!(
+                path = %authz::authuser_path(&state.config_path).display(),
+                error = %error,
+                "无法读取 authuser.json，拒绝访问"
+            );
+            false
+        }
+    }
 }
 
 pub fn session_id_from_headers(headers: &HeaderMap) -> Option<String> {

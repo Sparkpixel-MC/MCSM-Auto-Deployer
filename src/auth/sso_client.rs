@@ -78,6 +78,11 @@ impl SsoClient {
         }
         let value: Value = serde_json::from_str(&text)
             .map_err(|error| AuthError::Provider(format!("Token 响应不是 JSON: {error}")))?;
+        if let Some(token_type) = value.get("token_type").and_then(Value::as_str) {
+            if !token_type.eq_ignore_ascii_case("bearer") {
+                return Err(AuthError::Provider("Token 类型不是 Bearer".to_string()));
+            }
+        }
         value
             .get("access_token")
             .and_then(Value::as_str)
@@ -109,11 +114,11 @@ impl SsoClient {
         }
         let value: Value = serde_json::from_str(&text)
             .map_err(|error| AuthError::Provider(format!("UserInfo 响应不是 JSON: {error}")))?;
-        let subject = ["sub", "preferred_username", "email", "name"]
-            .iter()
-            .find_map(|key| value.get(*key).and_then(Value::as_str))
+        let subject = value
+            .get("sub")
+            .and_then(Value::as_str)
             .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| AuthError::Provider("UserInfo 响应缺少用户标识".to_string()))?
+            .ok_or_else(|| AuthError::Provider("UserInfo 响应缺少 sub".to_string()))?
             .to_string();
         let display_name = ["name", "preferred_username", "email"]
             .iter()
@@ -129,11 +134,7 @@ impl SsoClient {
 
 fn provider_error(text: &str) -> String {
     if let Ok(value) = serde_json::from_str::<Value>(text) {
-        if let Some(message) = value
-            .get("error_description")
-            .or_else(|| value.get("error"))
-            .and_then(Value::as_str)
-        {
+        if let Some(message) = value.get("error").and_then(Value::as_str) {
             return sanitize(message);
         }
     }

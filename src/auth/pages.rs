@@ -203,10 +203,8 @@ pub fn transition_page() -> String {
         r#"<div class="spinner" role="status" aria-label="正在连接"></div>
 <h1>正在尝试连接单点登录</h1>
 <p class="copy">正在跳转到身份认证服务，请稍候。此页面不会收集任何账号或密码。</p>
-<noscript><p class="copy">浏览器未启用 JavaScript，请点击下方按钮继续。</p><div class="actions"><a class="button" href="/auth/login">继续登录</a></div></noscript>
-<script>
-window.setTimeout(function () { window.location.replace('/auth/login'); }, 700);
-</script>"#,
+<noscript><p class="copy">浏览器未自动跳转，请点击下方按钮继续。</p><div class="actions"><a class="button" href="/auth/login">继续登录</a></div></noscript>
+<meta http-equiv="refresh" content="1;url=/auth/login">"#,
     )
 }
 
@@ -241,15 +239,32 @@ pub fn failure_page(reason: &str) -> String {
     shell("单点登录失败", "SINGLE SIGN-ON", &body)
 }
 
-pub fn permission_denied_page() -> String {
-    shell(
-        "无权限访问",
-        "ACCESS DENIED",
+pub fn operation_denied_page(csrf: &str) -> String {
+    let body = format!(
+        r#"<div class="status-icon error" aria-hidden="true">403</div>
+<h1>当前账号没有此操作权限</h1>
+<p class="copy">你的 SSO 身份已通过认证，但 <code>authuser.json</code> 中的角色不允许执行写操作。只读账号可以查看监控大屏，不能修改配置、部署或重启。</p>
+<form class="actions" method="post" action="/auth/logout">
+<input type="hidden" name="csrf_token" value="{}">
+<button class="button" type="submit">退出当前账号</button>
+</form>"#,
+        escape(csrf)
+    );
+    shell("权限不足", "ACCESS DENIED", &body)
+}
+
+pub fn permission_denied_page(csrf: &str) -> String {
+    let body = format!(
         r#"<div class="status-icon error" aria-hidden="true">403</div>
 <h1>当前 SSO 用户无权访问后台</h1>
 <p class="copy">你的身份已通过 SSO 认证，但用户标识不在与 <code>config.toml</code> 同级的 <code>authuser.json</code> 允许列表中，因此不能访问后台管理或修改任何配置。</p>
-<div class="actions"><a class="button" href="/auth/logout">退出当前账号</a></div>"#,
-    )
+<form class="actions" method="post" action="/auth/logout">
+<input type="hidden" name="csrf_token" value="{}">
+<button class="button" type="submit">退出当前账号</button>
+</form>"#,
+        escape(csrf)
+    );
+    shell("无权限访问", "ACCESS DENIED", &body)
 }
 
 pub fn forbidden_page() -> String {

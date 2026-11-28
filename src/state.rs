@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{watch, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -319,6 +320,8 @@ struct PersistedTask {
     #[serde(default)]
     deployed_remote_path: Option<String>,
     updated_at: Option<u64>,
+    #[serde(default)]
+    sha256: Option<String>,
 }
 
 pub struct AppState {
@@ -450,8 +453,8 @@ impl AppState {
     }
 
     pub fn build_status(&self) -> StatusResponse {
-        let config = self.config.read().clone();
-        let runtimes = self.runtime.read().clone();
+        let config = self.config.read();
+        let runtimes = self.runtime.read();
         let now = now_ms();
         let mut tasks = Vec::with_capacity(config.tasks.len());
         let mut update_count = 0_usize;
@@ -655,6 +658,7 @@ impl AppState {
                         deployed_asset: runtime.deployed_asset,
                         deployed_remote_path: runtime.deployed_remote_path,
                         updated_at: runtime.last_updated_at,
+                        sha256: runtime.sha256,
                     },
                 );
             }
@@ -668,32 +672,67 @@ impl AppState {
             }
         }
         let temp_path = self.state_path.with_extension("json.tmp");
-        tokio::fs::write(&temp_path, serialized)
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&temp_path)
+            .await
+            .with_context(|| format!("无法创建状态文件 {}", temp_path.display()))?;
+        file.write_all(&serialized)
             .await
             .with_context(|| format!("无法写入状态文件 {}", temp_path.display()))?;
-        if let Err(error) = tokio::fs::rename(&temp_path, &self.state_path).await {
-            // Windows cannot rename over an existing file. Remove and retry.
-            if self.state_path.exists() {
-                let _ = tokio::fs::remove_file(&self.state_path).await;
-                tokio::fs::rename(&temp_path, &self.state_path)
-                    .await
-                    .with_context(|| format!("无法替换状态文件 {}", self.state_path.display()))?;
-            } else {
-                return Err(error)
-                    .with_context(|| format!("无法写入状态文件 {}", self.state_path.display()));
-            }
-        }
+        file.sync_all().await.context("同步状态文件失败")?;
+        replace_state_with_backup(&temp_path, &self.state_path)
+            .await
+            .with_context(|| format!("无法替换状态文件 {}", self.state_path.display()))?;
         Ok(())
     }
+}
+
+async fn replace_state_with_backup(temp: &Path, target: &Path) -> Result<()> {
+    let backup = target.with_extension("bak");
+    if target.exists() {
+        if backup.exists() {
+            tokio::fs::remove_file(&backup)
+                .await
+                .with_context(|| format!("无法清理旧状态备份 {}", backup.display()))?;
+        }
+        tokio::fs::rename(target, &backup)
+            .await
+            .with_context(|| format!("无法备份状态文件 {}", target.display()))?;
+    }
+    if let Err(error) = tokio::fs::rename(temp, target).await {
+        if backup.exists() {
+            let _ = tokio::fs::rename(&backup, target).await;
+        }
+        return Err(error).with_context(|| format!("无法替换状态文件 {}", target.display()));
+    }
+    if backup.exists() {
+        let _ = tokio::fs::remove_file(&backup).await;
+    }
+    Ok(())
 }
 
 fn build_restart_list(persisted: &PersistedState) -> Vec<ScheduledRestart> {
     let mut restarts = persisted.restarts.clone();
     // A crash may have left a restart in Running state. Put it back in the
     // queue so it is retried by the restart scheduler.
+    let now = now_ms();
     for restart in &mut restarts {
         if restart.status == ScheduledRestartStatus::Running {
-            restart.status = ScheduledRestartStatus::Pending;
+            if restart.restart_at.saturating_add(10 * 60 * 1_000) < now {
+                restart.status = ScheduledRestartStatus::Failed;
+                restart.last_error = Some(
+                    "进程重启时该计划已超时超过 10 分钟，已标记为过期，请人工确认".to_string(),
+                );
+            } else {
+                restart.status = ScheduledRestartStatus::Pending;
+            }
         }
     }
     prune_restart_history(&mut restarts);
@@ -747,6 +786,7 @@ fn build_runtime_map(config: &Config, persisted: &PersistedState) -> HashMap<Str
             runtime.deployed_asset = saved.deployed_asset.clone();
             runtime.deployed_remote_path = saved.deployed_remote_path.clone();
             runtime.last_updated_at = saved.updated_at;
+            runtime.sha256 = saved.sha256.clone();
         }
         if !task.enabled {
             runtime.phase = TaskPhase::Disabled;
@@ -757,6 +797,11 @@ fn build_runtime_map(config: &Config, persisted: &PersistedState) -> HashMap<Str
 }
 
 pub fn is_real_secret(value: &str) -> bool {
-    let trimmed = value.trim();
-    !trimmed.is_empty() && !trimmed.starts_with("YOUR_")
+    let trimmed = value.trim().to_ascii_lowercase();
+    !trimmed.is_empty()
+        && !trimmed.starts_with("your_")
+        && !matches!(
+            trimmed.as_str(),
+            "11111" | "changeme" | "change-me" | "test" | "placeholder"
+        )
 }

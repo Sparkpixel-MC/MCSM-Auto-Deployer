@@ -9,40 +9,6 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23141218'/%3E%3Cpath d='M12 4 5 8v8l7 4 7-4V8l-7-4Zm0 2.2 4.9 2.8-4.9 2.8-4.9-2.8 4.9-2.8ZM7 10.2l4 2.3v4.2l-4-2.3v-4.2Zm10 0v4.2l-4 2.3v-4.2l4-2.3Z' fill='%23D0BCFF'/%3E%3C/svg%3E">
   <title>MCSM-Auto-Deployer · 自动部署控制台</title>
 
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Roboto+Flex:opsz,wght@8..144,400..800&family=Roboto+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-  <link href="https://cdn.jsdelivr.net/npm/daisyui@5" rel="stylesheet" type="text/css">
-  <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
-
-  <style type="text/tailwindcss">
-    @theme {
-      --color-md-primary: #D0BCFF;
-      --color-md-on-primary: #381E72;
-      --color-md-primary-container: #4F378B;
-      --color-md-on-primary-container: #EADDFF;
-      --color-md-secondary: #CCC2DC;
-      --color-md-secondary-container: #4A4458;
-      --color-md-tertiary: #EFB8C8;
-      --color-md-tertiary-container: #633B48;
-      --color-md-surface: #141218;
-      --color-md-surface-container: #211F26;
-      --color-md-surface-container-high: #2B2930;
-      --color-md-on-surface: #E6E0E9;
-      --color-md-on-surface-variant: #CAC4D0;
-      --color-md-outline-variant: #49454F;
-      --color-md-error: #F2B8B5;
-      --radius-md-card: 12px;
-      --radius-md-btn: 20px;
-      --radius-md-fab: 16px;
-      --radius-md-dialog: 28px;
-      --font-display: "Roboto Flex", "Inter", "Noto Sans SC", sans-serif;
-      --font-body: "Inter", "Noto Sans SC", sans-serif;
-      --font-mono: "Roboto Mono", "SFMono-Regular", Consolas, monospace;
-      --ease-md: cubic-bezier(0.2, 0, 0, 1);
-    }
-  </style>
-
   <style>
     /* =====================================================================
        Material Design 3 tokens — Baseline Dark, seeded from #6750A4.
@@ -2861,7 +2827,7 @@
 
         <div class="dialog-note">
           <svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg>
-          <span>批量部署期间不会逐个重启实例。全部任务结束后，每个受影响实例会登记一条统一重启；若所选任务属于不同实例，将分别调度。重复登记会合并为同实例的一条计划。</span>
+          <span>批量部署期间任务串行执行，结束时间不确定，因此计划重启会自动顺延；不会逐个重启实例。全部任务结束后，每个受影响实例会登记一条统一重启；若所选任务属于不同实例，将分别调度。重复登记会合并为同实例的一条计划。</span>
         </div>
       </div>
       <div class="dialog-footer">

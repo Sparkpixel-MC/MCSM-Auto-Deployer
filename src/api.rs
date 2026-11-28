@@ -19,6 +19,7 @@ use std::fmt;
 use std::path::Path as FsPath;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::broadcast;
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -88,6 +89,17 @@ impl fmt::Display for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if self.status.is_server_error() {
+            tracing::error!(code = self.code, error = %self.message, "API 内部错误");
+            return (
+                self.status,
+                Json(json!({
+                    "error": "内部服务器错误",
+                    "code": "internal_error",
+                })),
+            )
+                .into_response();
+        }
         (
             self.status,
             Json(json!({
@@ -263,26 +275,46 @@ async fn write_config_file(path: &FsPath, bytes: &[u8]) -> Result<()> {
         }
     }
     let temp_path = path.with_extension("toml.tmp");
-    tokio::fs::write(&temp_path, bytes)
-        .await
-        .with_context(|| format!("无法写入临时配置 {}", temp_path.display()))?;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let permissions = std::fs::Permissions::from_mode(0o600);
-        if let Err(error) = std::fs::set_permissions(&temp_path, permissions) {
-            tracing::warn!(error = %error, "无法将配置文件权限设置为 0600");
-        }
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    if let Err(error) = tokio::fs::rename(&temp_path, path).await {
-        if path.exists() {
-            let _ = tokio::fs::remove_file(path).await;
-            tokio::fs::rename(&temp_path, path)
+    let mut file = options
+        .open(&temp_path)
+        .await
+        .with_context(|| format!("无法创建临时配置 {}", temp_path.display()))?;
+    file.write_all(bytes)
+        .await
+        .with_context(|| format!("无法写入临时配置 {}", temp_path.display()))?;
+    file.sync_all().await.context("同步临时配置失败")?;
+    replace_with_backup(&temp_path, path)
+        .await
+        .with_context(|| format!("无法替换配置文件 {}", path.display()))
+}
+
+async fn replace_with_backup(temp: &FsPath, target: &FsPath) -> Result<()> {
+    let backup = target.with_extension("bak");
+    if target.exists() {
+        if backup.exists() {
+            tokio::fs::remove_file(&backup)
                 .await
-                .with_context(|| format!("无法替换配置文件 {}", path.display()))?;
-        } else {
-            return Err(error).with_context(|| format!("无法替换配置文件 {}", path.display()));
+                .with_context(|| format!("无法清理旧备份 {}", backup.display()))?;
         }
+        tokio::fs::rename(target, &backup)
+            .await
+            .with_context(|| format!("无法备份 {}", target.display()))?;
+    }
+    if let Err(error) = tokio::fs::rename(temp, target).await {
+        if backup.exists() {
+            let _ = tokio::fs::rename(&backup, target).await;
+        }
+        return Err(error).with_context(|| format!("无法替换 {}", target.display()));
+    }
+    if backup.exists() {
+        let _ = tokio::fs::remove_file(&backup).await;
     }
     Ok(())
 }
@@ -317,6 +349,14 @@ async fn batch_update(
             }
             None => return Err(ApiError::not_found(format!("任务不存在: {id}"))),
         }
+    }
+    let now = now_ms();
+    if payload.restart_at < now.saturating_add(5_000)
+        || payload.restart_at > now.saturating_add(7 * 24 * 60 * 60 * 1_000)
+    {
+        return Err(ApiError::bad_request(
+            "重启时间必须在当前时间之后 5 秒到 7 天之间",
+        ));
     }
     let mode = payload
         .restart_mode
@@ -356,6 +396,22 @@ async fn schedule_restart(
 ) -> Result<Json<ScheduledRestart>, ApiError> {
     let config = state.config_snapshot();
     let mode = payload.restart_mode.unwrap_or(config.mcsm.restart_mode);
+    let belongs_to_task = config.tasks.iter().any(|task| {
+        task.mcsm_daemon_id == payload.daemon_id && task.mcsm_instance_uuid == payload.instance_uuid
+    });
+    if !belongs_to_task {
+        return Err(ApiError::bad_request(
+            "daemon_id / instance_uuid 不属于任何已配置任务",
+        ));
+    }
+    let now = now_ms();
+    if payload.restart_at < now.saturating_add(5_000)
+        || payload.restart_at > now.saturating_add(7 * 24 * 60 * 60 * 1_000)
+    {
+        return Err(ApiError::bad_request(
+            "重启时间必须在当前时间之后 5 秒到 7 天之间",
+        ));
+    }
     let mut task_names = Vec::new();
     for id in &payload.task_ids {
         if let Some(task) = state.task_config(id) {

@@ -103,6 +103,8 @@ pub async fn resolve(
         download_url,
         size: file.map(|value| value.size).unwrap_or(0),
         expected_sha256: None,
+        expected_sha512: None,
+        expected_sha1: None,
         from_cache: false,
         rate_limit_remaining: None,
     })

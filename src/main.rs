@@ -59,6 +59,7 @@ async fn main() -> Result<()> {
             Arc::clone(&state),
             auth::require_sso,
         ))
+        .layer(middleware::from_fn(web::security_headers))
         .with_state(Arc::clone(&state));
 
     let listener = TcpListener::bind(&config.server.bind)
@@ -75,10 +76,13 @@ async fn main() -> Result<()> {
         "已加载自动部署任务"
     );
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("Axum 服务异常退出")?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("Axum 服务异常退出")?;
     tracing::info!("服务已停止");
     Ok(())
 }

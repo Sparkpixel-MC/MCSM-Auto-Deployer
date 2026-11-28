@@ -25,6 +25,8 @@ lcov.info
 /config.local.toml
 /config.*.toml
 /authuser.json
+*.json.tmp
+*.bak
 .env
 .env.*
 !.env.example

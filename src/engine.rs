@@ -12,13 +12,21 @@ use crate::sources::ResolvedArtifact;
 use crate::state::{AppState, DownloadProgress, TaskPhase};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::{BTreeMap, HashSet};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
 
 pub struct Engine {
     state: Arc<AppState>,
+}
+
+struct FlagGuard<'a>(&'a AtomicBool);
+
+impl Drop for FlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl Engine {
@@ -103,6 +111,7 @@ impl Engine {
         }
         let engine = Arc::clone(self);
         tokio::spawn(async move {
+            let _guard = FlagGuard(&engine.state.check_all_active);
             engine.run_all_checks_inner().await;
         });
         true
@@ -118,6 +127,7 @@ impl Engine {
             tracing::warn!("全局检查已在进行中，本次调度跳过");
             return;
         }
+        let _guard = FlagGuard(&self.state.check_all_active);
         self.run_all_checks_inner().await;
     }
 
@@ -145,7 +155,6 @@ impl Engine {
                 );
             }
         }
-        self.state.check_all_active.store(false, Ordering::SeqCst);
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis() as u64,
             "全局版本检查完成"
@@ -176,6 +185,7 @@ impl Engine {
         }
         let engine = Arc::clone(self);
         tokio::spawn(async move {
+            let _guard = FlagGuard(&engine.state.batch_active);
             engine
                 .run_batch_inner(task_ids, restart_at, restart_mode)
                 .await;
@@ -268,7 +278,6 @@ impl Engine {
             }
         }
 
-        self.state.batch_active.store(false, Ordering::SeqCst);
         tracing::info!(
             succeeded,
             failed,
@@ -589,42 +598,6 @@ impl Engine {
             "SHA-256 校验完成"
         );
 
-        if task.cleanup_old {
-            self.state.update_runtime(&task.id, |runtime| {
-                runtime.phase = TaskPhase::Cleaning;
-                runtime.start_step("cleanup", "列出目标目录并匹配旧文件");
-                runtime.progress = None;
-            });
-            let previous = self.state.runtime_snapshot(&task.id).unwrap_or_default();
-            let tracked = previous.deployed_remote_path.clone().or_else(|| {
-                previous.deployed_asset.as_ref().map(|asset| {
-                    let dir = task.mcsm_target_path.trim_end_matches('/');
-                    let dir = if dir.is_empty() { "/" } else { dir };
-                    join_posix(dir, asset)
-                })
-            });
-            let deleted = self
-                .cleanup_old_remote_files(&mcsm, task, &artifact, tracked.as_deref())
-                .await
-                .context("清理旧版远程文件失败")?;
-            self.state.update_runtime(&task.id, |runtime| {
-                if deleted.is_empty() {
-                    runtime.finish_step("cleanup", "没有需要清理的旧文件");
-                } else {
-                    runtime.finish_step("cleanup", format!("已删除 {} 个旧文件", deleted.len()));
-                }
-            });
-            tracing::info!(
-                task_id = %task.id,
-                deleted = deleted.len(),
-                "旧版远程文件清理完成"
-            );
-        } else {
-            self.state.update_runtime(&task.id, |runtime| {
-                runtime.skip_step("cleanup", "未启用旧版清理");
-            });
-        }
-
         let target = McsmClient::resolve_target(task, &artifact.asset_name)?;
         let threshold_bytes = config
             .mcsm
@@ -772,21 +745,43 @@ impl Engine {
             "文件上传完成"
         );
 
-        self.state.update_runtime(&task.id, |runtime| {
-            if upload.uploaded_path == upload.final_path {
-                runtime.skip_step("rename", "目标保留上传文件名，无需重命名");
-            }
-            runtime.current_version = Some(latest_version.clone());
-            runtime.deployed_asset = Some(latest_asset.clone());
-            runtime.deployed_remote_path = Some(upload.final_path.clone());
-            runtime.last_updated_at = Some(now_ms());
-            runtime.update_available = false;
-            runtime.sha256 = Some(download.sha256.clone());
-            runtime.last_error = None;
-            runtime.restart_deferred = false;
-        });
-        if let Err(error) = self.state.persist().await {
-            tracing::warn!(task_id = %task.id, error = %error, "部署成功但状态持久化失败");
+        // Delete old files only after the new artifact is safely on the
+        // instance. A failed upload therefore leaves the previous version in
+        // place; this is deliberately a different order from the old behavior.
+        if task.cleanup_old {
+            self.state.update_runtime(&task.id, |runtime| {
+                runtime.phase = TaskPhase::Cleaning;
+                runtime.start_step("cleanup", "新文件已就位，正在清理旧文件");
+                runtime.progress = None;
+            });
+            let previous = self.state.runtime_snapshot(&task.id).unwrap_or_default();
+            let tracked = previous.deployed_remote_path.clone().or_else(|| {
+                previous.deployed_asset.as_ref().map(|asset| {
+                    let dir = task.mcsm_target_path.trim_end_matches('/');
+                    let dir = if dir.is_empty() { "/" } else { dir };
+                    join_posix(dir, asset)
+                })
+            });
+            let deleted = self
+                .cleanup_old_remote_files(&mcsm, task, &artifact, tracked.as_deref())
+                .await
+                .context("清理旧版远程文件失败")?;
+            self.state.update_runtime(&task.id, |runtime| {
+                if deleted.is_empty() {
+                    runtime.finish_step("cleanup", "没有需要清理的旧文件");
+                } else {
+                    runtime.finish_step("cleanup", format!("已删除 {} 个旧文件", deleted.len()));
+                }
+            });
+            tracing::info!(
+                task_id = %task.id,
+                deleted = deleted.len(),
+                "旧版远程文件清理完成"
+            );
+        } else {
+            self.state.update_runtime(&task.id, |runtime| {
+                runtime.skip_step("cleanup", "未启用旧版清理");
+            });
         }
 
         if task.restart && !suppress_restart {
@@ -803,6 +798,15 @@ impl Engine {
             match mcsm.restart_instance(task, mode).await {
                 Ok(()) => {
                     tracing::info!(task_id = %task.id, "实例重启指令已发送");
+                    self.record_deployment(
+                        task,
+                        &latest_version,
+                        &latest_asset,
+                        &upload,
+                        &download.sha256,
+                        false,
+                    )
+                    .await;
                 }
                 Err(error) => {
                     tracing::error!(
@@ -814,8 +818,16 @@ impl Engine {
                 }
             }
         } else if suppress_restart {
+            self.record_deployment(
+                task,
+                &latest_version,
+                &latest_asset,
+                &upload,
+                &download.sha256,
+                true,
+            )
+            .await;
             self.state.update_runtime(&task.id, |runtime| {
-                runtime.restart_deferred = true;
                 runtime.skip_step("restart", "已跳过逐任务重启，等待统一重启");
             });
             tracing::info!(
@@ -823,6 +835,15 @@ impl Engine {
                 "文件更新完成，已跳过逐任务重启，等待统一重启"
             );
         } else {
+            self.record_deployment(
+                task,
+                &latest_version,
+                &latest_asset,
+                &upload,
+                &download.sha256,
+                false,
+            )
+            .await;
             self.state.update_runtime(&task.id, |runtime| {
                 runtime.skip_step("restart", "任务未启用自动重启");
             });
@@ -840,6 +861,33 @@ impl Engine {
             "任务完成：版本已部署"
         );
         Ok(())
+    }
+
+    async fn record_deployment(
+        &self,
+        task: &TaskConfig,
+        latest_version: &str,
+        latest_asset: &str,
+        upload: &UploadOutcome,
+        sha256: &str,
+        restart_deferred: bool,
+    ) {
+        self.state.update_runtime(&task.id, |runtime| {
+            if upload.uploaded_path == upload.final_path {
+                runtime.skip_step("rename", "目标保留上传文件名，无需重命名");
+            }
+            runtime.current_version = Some(latest_version.to_string());
+            runtime.deployed_asset = Some(latest_asset.to_string());
+            runtime.deployed_remote_path = Some(upload.final_path.clone());
+            runtime.last_updated_at = Some(now_ms());
+            runtime.update_available = false;
+            runtime.sha256 = Some(sha256.to_string());
+            runtime.last_error = None;
+            runtime.restart_deferred = restart_deferred;
+        });
+        if let Err(error) = self.state.persist().await {
+            tracing::warn!(task_id = %task.id, error = %error, "部署成功但状态持久化失败");
+        }
     }
 
     /// Build the set of old remote files to delete. Both a tracked path and a
@@ -899,6 +947,14 @@ impl Engine {
                 "没有发现需要清理的旧版远程文件"
             );
             return Ok(Vec::new());
+        }
+        let max_files = self.state.config_snapshot().mcsm.cleanup_max_files.max(1);
+        if to_delete.len() as u64 > max_files {
+            bail!(
+                "清理将删除 {} 个文件，超过 mcsm.cleanup_max_files={} 上限，已中止；请缩小 cleanup_regex 或手工处理",
+                to_delete.len(),
+                max_files
+            );
         }
         tracing::info!(
             task_id = %task.id,

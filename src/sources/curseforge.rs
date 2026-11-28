@@ -31,6 +31,14 @@ struct CurseFile {
     download_url: Option<String>,
     #[serde(default)]
     game_versions: Vec<String>,
+    #[serde(default)]
+    hashes: Vec<CurseHash>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CurseHash {
+    algo: u32,
+    value: String,
 }
 
 pub async fn resolve(
@@ -115,6 +123,12 @@ pub async fn resolve(
             download_url,
             size: file.file_length,
             expected_sha256: None,
+            expected_sha512: None,
+            expected_sha1: file
+                .hashes
+                .iter()
+                .find(|hash| hash.algo == 1)
+                .map(|hash| hash.value.clone()),
             from_cache: false,
             rate_limit_remaining: None,
         });

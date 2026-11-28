@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -11,6 +11,28 @@ pub enum AuthzError {
     Invalid(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Viewer,
+    Operator,
+    Admin,
+}
+
+impl Role {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "viewer" => Some(Self::Viewer),
+            "operator" => Some(Self::Operator),
+            "admin" => Some(Self::Admin),
+            _ => None,
+        }
+    }
+
+    pub fn can_write(self) -> bool {
+        matches!(self, Self::Operator | Self::Admin)
+    }
+}
+
 pub fn authuser_path(config_path: &Path) -> PathBuf {
     let directory = config_path
         .parent()
@@ -19,20 +41,23 @@ pub fn authuser_path(config_path: &Path) -> PathBuf {
     directory.join("authuser.json")
 }
 
-pub async fn is_allowed(config_path: &Path, subject: &str) -> Result<bool, AuthzError> {
+pub async fn role_for(config_path: &Path, subject: &str) -> Result<Option<Role>, AuthzError> {
     let path = authuser_path(config_path);
     let text = match tokio::fs::read_to_string(&path).await {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(AuthzError::Io(error)),
     };
     let value: Value = serde_json::from_str(&text)
         .map_err(|error| AuthzError::Invalid(format!("JSON 解析失败: {error}")))?;
-    let allowed = parse_allowed(&value)?;
-    Ok(allowed.contains(subject))
+    Ok(parse_allowed(&value)?.get(subject).copied())
 }
 
-fn parse_allowed(value: &Value) -> Result<HashSet<String>, AuthzError> {
+pub async fn is_allowed(config_path: &Path, subject: &str) -> Result<bool, AuthzError> {
+    Ok(role_for(config_path, subject).await?.is_some())
+}
+
+fn parse_allowed(value: &Value) -> Result<HashMap<String, Role>, AuthzError> {
     let entries = match value {
         Value::Array(items) => items.as_slice(),
         Value::Object(map) => map
@@ -46,15 +71,29 @@ fn parse_allowed(value: &Value) -> Result<HashSet<String>, AuthzError> {
             ))
         }
     };
-    let mut allowed = HashSet::new();
+    let mut allowed = HashMap::new();
     for entry in entries {
-        let sub = match entry {
-            Value::String(sub) => sub.trim(),
-            Value::Object(map) => map
-                .get("sub")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .ok_or_else(|| AuthzError::Invalid("users 对象项必须包含字符串 sub".to_string()))?,
+        let (sub, role) = match entry {
+            Value::String(sub) => (sub.trim(), Role::Admin),
+            Value::Object(map) => {
+                let sub = map
+                    .get("sub")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .ok_or_else(|| {
+                        AuthzError::Invalid("users 对象项必须包含字符串 sub".to_string())
+                    })?;
+                let role = map
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .map(|value| {
+                        Role::parse(value)
+                            .ok_or_else(|| AuthzError::Invalid(format!("未知角色: {value}")))
+                    })
+                    .transpose()?
+                    .unwrap_or(Role::Admin);
+                (sub, role)
+            }
             _ => {
                 return Err(AuthzError::Invalid(
                     "users 项必须是 sub 字符串或包含 sub 的对象".to_string(),
@@ -62,7 +101,7 @@ fn parse_allowed(value: &Value) -> Result<HashSet<String>, AuthzError> {
             }
         };
         if !sub.is_empty() {
-            allowed.insert(sub.to_string());
+            allowed.insert(sub.to_string(), role);
         }
     }
     Ok(allowed)
@@ -77,22 +116,22 @@ mod tests {
         let array = serde_json::json!(["user-a", "user-b"]);
         match parse_allowed(&array) {
             Ok(allowed) => {
-                assert!(allowed.contains("user-a"));
-                assert!(allowed.contains("user-b"));
+                assert_eq!(allowed.get("user-a"), Some(&Role::Admin));
+                assert_eq!(allowed.get("user-b"), Some(&Role::Admin));
             }
             Err(error) => assert!(false, "array parse failed: {error}"),
         }
         let object = serde_json::json!({
             "users": [
                 "user-a",
-                { "sub": "user-c", "name": "User C" }
+                { "sub": "user-c", "name": "User C", "role": "viewer" }
             ]
         });
         match parse_allowed(&object) {
             Ok(allowed) => {
-                assert!(allowed.contains("user-a"));
-                assert!(allowed.contains("user-c"));
-                assert!(!allowed.contains("user-b"));
+                assert_eq!(allowed.get("user-a"), Some(&Role::Admin));
+                assert_eq!(allowed.get("user-c"), Some(&Role::Viewer));
+                assert!(!allowed.contains_key("user-b"));
             }
             Err(error) => assert!(false, "object parse failed: {error}"),
         }

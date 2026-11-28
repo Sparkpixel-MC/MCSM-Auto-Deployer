@@ -31,6 +31,16 @@ struct ModrinthFile {
     primary: bool,
     #[serde(default)]
     size: u64,
+    #[serde(default)]
+    hashes: Option<ModrinthHashes>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ModrinthHashes {
+    #[serde(default)]
+    sha512: Option<String>,
+    #[serde(default)]
+    sha1: Option<String>,
 }
 
 pub async fn resolve(
@@ -98,6 +108,11 @@ pub async fn resolve(
                 download_url: file.url.clone(),
                 size: file.size,
                 expected_sha256: None,
+                expected_sha512: file
+                    .hashes
+                    .as_ref()
+                    .and_then(|hashes| hashes.sha512.clone()),
+                expected_sha1: file.hashes.as_ref().and_then(|hashes| hashes.sha1.clone()),
                 from_cache: false,
                 rate_limit_remaining: None,
             });

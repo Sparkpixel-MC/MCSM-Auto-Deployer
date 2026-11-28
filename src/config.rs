@@ -142,6 +142,12 @@ pub struct McsmConfig {
     /// streaming the body through the panel/daemon upload path. 0 disables it.
     #[serde(default = "default_url_download_threshold_mb")]
     pub url_download_threshold_mb: u64,
+    /// Optional allowlist of Daemon hostnames/IPs accepted from passports.
+    /// Empty keeps the historical behaviour for existing deployments.
+    #[serde(default)]
+    pub allowed_daemon_hosts: Vec<String>,
+    #[serde(default = "default_cleanup_max_files")]
+    pub cleanup_max_files: u64,
 }
 
 impl Default for McsmConfig {
@@ -156,6 +162,8 @@ impl Default for McsmConfig {
             api_min_interval_ms: default_api_min_interval_ms(),
             api_retry_attempts: default_api_retry_attempts(),
             url_download_threshold_mb: default_url_download_threshold_mb(),
+            allowed_daemon_hosts: Vec::new(),
+            cleanup_max_files: default_cleanup_max_files(),
         }
     }
 }
@@ -170,6 +178,10 @@ fn default_api_retry_attempts() -> u32 {
 
 fn default_url_download_threshold_mb() -> u64 {
     8
+}
+
+fn default_cleanup_max_files() -> u64 {
+    5
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -441,11 +453,16 @@ impl SsoConfig {
 }
 
 fn is_placeholder(value: &str) -> bool {
-    let value = value.trim();
-    value.starts_with("YOUR_")
-        || value.contains("YOUR_")
+    let value = value.trim().to_ascii_lowercase();
+    value.is_empty()
+        || value.starts_with("your_")
+        || value.contains("your_")
         || value.contains("your-host")
         || value.contains("sso.example.com")
+        || matches!(
+            value.as_str(),
+            "11111" | "changeme" | "change-me" | "test" | "placeholder"
+        )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -512,6 +529,14 @@ impl Config {
         self.mcsm.api_min_interval_ms = self.mcsm.api_min_interval_ms.min(5_000);
         self.mcsm.api_retry_attempts = self.mcsm.api_retry_attempts.clamp(1, 10);
         self.mcsm.url_download_threshold_mb = self.mcsm.url_download_threshold_mb.min(4_096);
+        self.mcsm.cleanup_max_files = self.mcsm.cleanup_max_files.clamp(1, 100);
+        self.mcsm.allowed_daemon_hosts = self
+            .mcsm
+            .allowed_daemon_hosts
+            .iter()
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty())
+            .collect();
 
         self.github.api_base = self
             .github
@@ -602,6 +627,14 @@ impl Config {
         }
         if self.server.poll_interval_secs > 86_400 {
             bail!("server.poll_interval_secs 不能大于 86400 秒");
+        }
+        let state_path = std::path::Path::new(&self.server.state_file);
+        if state_path.is_absolute()
+            || state_path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            bail!("server.state_file 必须是相对路径且不能包含 ..");
         }
         if self.mcsm.timeout_secs < 10 {
             bail!("mcsm.timeout_secs 不能小于 10 秒");

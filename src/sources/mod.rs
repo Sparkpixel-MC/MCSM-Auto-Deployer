@@ -14,11 +14,12 @@ use crate::github::{select_asset, GithubClient};
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::StreamExt;
 use reqwest::{header, Client, StatusCode};
-use sha2::{Digest, Sha256};
+use sha1::Sha1;
+use sha2::{Digest, Sha256, Sha512};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Debug, Clone)]
 pub struct ResolvedArtifact {
@@ -35,6 +36,8 @@ pub struct ResolvedArtifact {
     pub url_download: Option<String>,
     pub size: u64,
     pub expected_sha256: Option<String>,
+    pub expected_sha512: Option<String>,
+    pub expected_sha1: Option<String>,
     pub from_cache: bool,
     pub rate_limit_remaining: Option<u64>,
 }
@@ -60,6 +63,8 @@ impl SourceManager {
             .context("构建内容平台 API HTTP 客户端失败")?;
         let download = Client::builder()
             .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(900))
+            .read_timeout(Duration::from_secs(60))
             .build()
             .context("构建资产下载 HTTP 客户端失败")?;
         Ok(Self {
@@ -128,6 +133,8 @@ impl SourceManager {
                 .as_deref()
                 .and_then(|digest| digest.strip_prefix("sha256:"))
                 .map(str::to_string),
+            expected_sha512: None,
+            expected_sha1: None,
             from_cache: poll.from_cache,
             rate_limit_remaining: poll.rate_limit_remaining,
         })
@@ -146,6 +153,14 @@ impl SourceManager {
     where
         F: FnMut(u64, Option<u64>),
     {
+        const MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+        if artifact.size > MAX_ARTIFACT_BYTES {
+            bail!(
+                "{} 资产大小 {} 超过 2 GiB 上限",
+                artifact.provider.label(),
+                artifact.size
+            );
+        }
         let user_agent = match artifact.provider {
             SourceType::Github => &config.github.user_agent,
             _ => &config.providers.user_agent,
@@ -206,6 +221,8 @@ impl SourceManager {
             .with_context(|| format!("无法创建临时文件 {}", destination.display()))?;
         let mut stream = response.bytes_stream();
         let mut hasher = Sha256::new();
+        let mut hasher_sha512 = Sha512::new();
+        let mut hasher_sha1 = Sha1::new();
         let mut downloaded = 0_u64;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|error| anyhow!("下载流中断: {}", error.without_url()))?;
@@ -213,7 +230,13 @@ impl SourceManager {
                 .await
                 .with_context(|| format!("写入临时文件 {} 失败", destination.display()))?;
             hasher.update(&chunk);
+            hasher_sha512.update(&chunk);
+            hasher_sha1.update(&chunk);
             downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded > MAX_ARTIFACT_BYTES {
+                let _ = tokio::fs::remove_file(destination).await;
+                bail!("下载超过 2 GiB 上限，已中止");
+            }
             progress(downloaded, total);
         }
         file.flush().await.context("刷新临时文件失败")?;
@@ -224,11 +247,40 @@ impl SourceManager {
                 bail!("下载不完整: 期望 {expected} 字节，实际 {downloaded} 字节");
             }
         }
+        let name = artifact.asset_name.to_ascii_lowercase();
+        if name.ends_with(".jar") || name.ends_with(".zip") {
+            let mut handle = tokio::fs::File::open(destination)
+                .await
+                .with_context(|| format!("无法重新打开 {}", destination.display()))?;
+            let mut magic = [0_u8; 4];
+            let valid = match handle.read_exact(&mut magic).await {
+                Ok(_) => matches!(&magic, b"PK\x03\x04" | b"PK\x05\x06"),
+                Err(_) => false,
+            };
+            if !valid {
+                let _ = tokio::fs::remove_file(destination).await;
+                bail!("下载的 JAR/ZIP 不是有效 ZIP 归档（魔数校验失败）");
+            }
+        }
         let digest = hex_digest(hasher.finalize().as_slice());
         if let Some(expected) = &artifact.expected_sha256 {
             if !digest.eq_ignore_ascii_case(expected) {
                 let _ = tokio::fs::remove_file(destination).await;
                 bail!("服务端声明的 SHA-256 与下载内容不一致");
+            }
+        }
+        if let Some(expected) = &artifact.expected_sha512 {
+            let actual = hex_digest(hasher_sha512.finalize().as_slice());
+            if !actual.eq_ignore_ascii_case(expected) {
+                let _ = tokio::fs::remove_file(destination).await;
+                bail!("Modrinth 声明的 SHA-512 与下载内容不一致");
+            }
+        }
+        if let Some(expected) = &artifact.expected_sha1 {
+            let actual = hex_digest(hasher_sha1.finalize().as_slice());
+            if !actual.eq_ignore_ascii_case(expected) {
+                let _ = tokio::fs::remove_file(destination).await;
+                bail!("CurseForge 声明的 SHA-1 与下载内容不一致");
             }
         }
         Ok(DownloadOutcome {

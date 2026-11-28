@@ -14,20 +14,25 @@ mod sso_client;
 use crate::state::AppState;
 pub use authz::authuser_path;
 pub use middleware::require_sso;
-pub use pages::{forbidden_page, not_configured_page, permission_denied_page, transition_page};
+pub use pages::{
+    forbidden_page, not_configured_page, operation_denied_page, permission_denied_page,
+    transition_page,
+};
 pub use session::AuthState;
-use sso_client::SsoClient;
 
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Form, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use serde::Deserialize;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use thiserror::Error;
 
 const SESSION_COOKIE: &str = "mcsm_sso_session";
+const STATE_COOKIE: &str = "mcsm_sso_state";
+const CSRF_COOKIE: &str = "mcsm_csrf";
 
 #[derive(Debug, Error)]
 pub enum AuthError {
@@ -46,13 +51,13 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/", get(entry))
         .route("/auth/login", get(login))
         .route("/auth/callback", get(callback))
-        .route("/auth/logout", get(logout))
+        .route("/auth/logout", post(logout))
 }
 
 pub fn is_public_path(path: &str) -> bool {
     matches!(
         path,
-        "/" | "/app.js" | "/auth/login" | "/auth/callback" | "/auth/logout"
+        "/" | "/app.js" | "/api/health" | "/auth/login" | "/auth/callback" | "/auth/logout"
     )
 }
 
@@ -68,12 +73,19 @@ async fn entry(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respon
         if is_allowed(&state, &session).await {
             return crate::web::static_handler(Uri::from_static("/")).await;
         }
-        return page_response(StatusCode::FORBIDDEN, pages::permission_denied_page());
+        return page_response(
+            StatusCode::FORBIDDEN,
+            pages::permission_denied_page(&session.csrf),
+        );
     }
     page_response(StatusCode::OK, transition_page())
 }
 
-async fn login(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+async fn login(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
     let config = state.config_snapshot();
     if !config.sso.is_configured() {
         return page_response(
@@ -85,7 +97,13 @@ async fn login(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respon
         if is_allowed(&state, &session).await {
             return Redirect::to("/").into_response();
         }
-        return page_response(StatusCode::FORBIDDEN, pages::permission_denied_page());
+        return page_response(
+            StatusCode::FORBIDDEN,
+            pages::permission_denied_page(&session.csrf),
+        );
+    }
+    if !state.auth.allow_auth_attempt(&peer.ip().to_string()) {
+        return rate_limit_response();
     }
     let pending_state = match state.auth.create_state() {
         Ok(state_id) => state_id,
@@ -94,7 +112,7 @@ async fn login(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respon
             return failure_response("无法创建登录状态，请稍后重试");
         }
     };
-    let client = match SsoClient::new(config.sso.clone()) {
+    let client = match state.auth.sso_client(&config.sso) {
         Ok(client) => client,
         Err(error) => {
             tracing::warn!(error = %error, "无法创建 SSO 客户端");
@@ -102,7 +120,10 @@ async fn login(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respon
         }
     };
     match client.authorization_url(&pending_state) {
-        Ok(url) => Redirect::to(url.as_str()).into_response(),
+        Ok(url) => {
+            let cookie = state_cookie(&pending_state, request_is_secure(&headers, &config.sso));
+            redirect_with_cookies(url.as_str(), &[cookie])
+        }
         Err(error) => {
             tracing::warn!(error = %error, "无法构造 SSO 授权地址");
             failure_response("SSO 授权地址无效，请检查配置")
@@ -120,6 +141,7 @@ struct CallbackQuery {
 
 async fn callback(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(query): Query<CallbackQuery>,
 ) -> Response {
@@ -129,6 +151,9 @@ async fn callback(
             StatusCode::OK,
             not_configured_page(&config.sso.missing_fields()),
         );
+    }
+    if !state.auth.allow_auth_attempt(&peer.ip().to_string()) {
+        return rate_limit_response();
     }
     if let Some(error) = query.error.as_deref() {
         let detail = query
@@ -148,10 +173,13 @@ async fn callback(
     let Some(state_id) = query.state.as_deref() else {
         return failure_response("回调缺少 state，可能是过期的登录请求");
     };
+    if cookie_value(&headers, STATE_COOKIE).as_deref() != Some(state_id) {
+        return failure_response("登录 state 与当前浏览器不匹配，请重新登录");
+    }
     if !state.auth.consume_state(state_id) {
         return failure_response("登录状态已失效或 state 不匹配，请重新登录");
     }
-    let client = match SsoClient::new(config.sso.clone()) {
+    let client = match state.auth.sso_client(&config.sso) {
         Ok(client) => client,
         Err(error) => {
             tracing::warn!(error = %error, "无法创建 SSO 客户端");
@@ -165,7 +193,7 @@ async fn callback(
             return failure_response(&format!("身份认证失败: {error}"));
         }
     };
-    let session = match state.auth.create_session(
+    let (session, csrf) = match state.auth.create_session(
         user.subject,
         user.display_name,
         config.sso.session_ttl_seconds,
@@ -176,18 +204,32 @@ async fn callback(
             return failure_response("无法创建本地会话");
         }
     };
-    let cookie = session_cookie(
-        &session,
-        config.sso.session_ttl_seconds,
-        request_is_secure(&headers, &config.sso),
-    );
-    redirect_with_cookie("/", &cookie)
+    let secure = request_is_secure(&headers, &config.sso);
+    let session_cookie = session_cookie(&session, config.sso.session_ttl_seconds, secure);
+    let csrf_cookie = csrf_cookie(&csrf, config.sso.session_ttl_seconds, secure);
+    redirect_with_cookies("/", &[session_cookie, csrf_cookie])
 }
 
-async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Some(session) = session_id_from_headers(&headers) {
-        state.auth.remove_session(&session);
+#[derive(Debug, Deserialize)]
+struct LogoutForm {
+    csrf_token: Option<String>,
+}
+
+async fn logout(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<LogoutForm>,
+) -> Response {
+    let Some(session_id) = session_id_from_headers(&headers) else {
+        return page_response(StatusCode::FORBIDDEN, pages::forbidden_page());
+    };
+    let Some(session) = state.auth.session(&session_id) else {
+        return page_response(StatusCode::FORBIDDEN, pages::forbidden_page());
+    };
+    if form.csrf_token.as_deref() != Some(session.csrf.as_str()) {
+        return page_response(StatusCode::FORBIDDEN, pages::forbidden_page());
     }
+    state.auth.remove_session(&session_id);
     let config = state.config_snapshot();
     let location = if config.sso.is_configured() && !config.sso.logout_url.trim().is_empty() {
         config.sso.logout_url.as_str()
@@ -195,7 +237,8 @@ async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         "/"
     };
     let cookie = clear_session_cookie();
-    redirect_with_cookie(location, &cookie)
+    let csrf = clear_cookie(CSRF_COOKIE);
+    redirect_with_cookies(location, &[cookie, csrf])
 }
 
 fn session_from_headers(state: &AppState, headers: &HeaderMap) -> Option<session::AuthSession> {
@@ -218,10 +261,14 @@ async fn is_allowed(state: &AppState, session: &session::AuthSession) -> bool {
 }
 
 pub fn session_id_from_headers(headers: &HeaderMap) -> Option<String> {
+    cookie_value(headers, SESSION_COOKIE)
+}
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     let cookie = headers.get(header::COOKIE)?.to_str().ok()?;
     cookie.split(';').find_map(|part| {
-        let (name, value) = part.trim().split_once('=')?;
-        if name == SESSION_COOKIE && !value.is_empty() {
+        let (cookie_name, value) = part.trim().split_once('=')?;
+        if cookie_name == name && !value.is_empty() {
             Some(value.to_string())
         } else {
             None
@@ -239,8 +286,30 @@ fn session_cookie(session: &str, ttl_seconds: u64, secure: bool) -> String {
     cookie
 }
 
+fn csrf_cookie(csrf: &str, ttl_seconds: u64, secure: bool) -> String {
+    let max_age = ttl_seconds.clamp(60, 604_800);
+    let mut cookie = format!("{CSRF_COOKIE}={csrf}; Path=/; SameSite=Lax; Max-Age={max_age}");
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    cookie
+}
+
+fn state_cookie(state: &str, secure: bool) -> String {
+    let mut cookie =
+        format!("{STATE_COOKIE}={state}; Path=/auth; HttpOnly; SameSite=Lax; Max-Age=300");
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    cookie
+}
+
 fn clear_session_cookie() -> String {
-    format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+    clear_cookie(SESSION_COOKIE)
+}
+
+fn clear_cookie(name: &str) -> String {
+    format!("{name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
 }
 
 fn request_is_secure(headers: &HeaderMap, sso: &crate::config::SsoConfig) -> bool {
@@ -259,18 +328,20 @@ fn request_is_secure(headers: &HeaderMap, sso: &crate::config::SsoConfig) -> boo
         .starts_with("https://")
 }
 
-fn redirect_with_cookie(location: &str, cookie: &str) -> Response {
+fn redirect_with_cookies(location: &str, cookies: &[String]) -> Response {
     let mut response = Redirect::to(location).into_response();
-    match HeaderValue::from_str(cookie) {
-        Ok(value) => {
-            response.headers_mut().append(header::SET_COOKIE, value);
-            response
-        }
-        Err(error) => {
-            tracing::error!(error = %error, "无法构造 SSO 会话 Cookie");
-            failure_response("无法保存登录会话")
+    for cookie in cookies {
+        match HeaderValue::from_str(cookie) {
+            Ok(value) => {
+                response.headers_mut().append(header::SET_COOKIE, value);
+            }
+            Err(error) => {
+                tracing::error!(error = %error, "无法构造 SSO 会话 Cookie");
+                return failure_response("无法保存登录会话");
+            }
         }
     }
+    response
 }
 
 fn page_response(status: StatusCode, body: String) -> Response {
@@ -283,6 +354,13 @@ fn page_response(status: StatusCode, body: String) -> Response {
 
 fn failure_response(reason: &str) -> Response {
     page_response(StatusCode::BAD_GATEWAY, pages::failure_page(reason))
+}
+
+fn rate_limit_response() -> Response {
+    page_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        pages::failure_page("登录请求过于频繁，请稍后重试"),
+    )
 }
 
 fn sanitize(value: &str) -> String {

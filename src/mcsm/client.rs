@@ -69,6 +69,7 @@ pub struct McsmClient {
     timeout: Duration,
     api_min_interval: Duration,
     api_retry_attempts: u32,
+    allowed_daemon_hosts: Vec<String>,
     events: Option<McsmEventSink>,
 }
 
@@ -95,6 +96,25 @@ impl McsmClient {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(20))
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 3 {
+                    return attempt.error(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "MCSM redirect limit exceeded",
+                    ));
+                }
+                let previous_host = attempt.previous().last().and_then(|url| url.host_str());
+                let next_host = attempt.url().host_str();
+                match (previous_host, next_host) {
+                    (Some(previous), Some(next)) if previous.eq_ignore_ascii_case(next) => {
+                        attempt.follow()
+                    }
+                    _ => attempt.error(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "cross-host MCSM redirect refused",
+                    )),
+                }
+            }))
             .danger_accept_invalid_certs(config.accept_invalid_certs)
             .build()
             .map_err(sanitize_network_error)?;
@@ -106,6 +126,7 @@ impl McsmClient {
             timeout,
             api_min_interval,
             api_retry_attempts,
+            allowed_daemon_hosts: config.allowed_daemon_hosts.clone(),
             events: None,
         })
     }
@@ -363,6 +384,18 @@ impl McsmClient {
         let absolute = normalize_daemon_http_origin(&raw, &self.daemon_scheme)?;
         let mut url = Url::parse(&absolute)
             .map_err(|error| McsmError::Config(format!("Daemon 上传地址无效: {error}")))?;
+        if !self.allowed_daemon_hosts.is_empty() {
+            let host = url.host_str().unwrap_or_default();
+            let allowed = self
+                .allowed_daemon_hosts
+                .iter()
+                .any(|entry| entry == "*" || entry.eq_ignore_ascii_case(host));
+            if !allowed {
+                return Err(McsmError::Config(format!(
+                    "Daemon 主机 {host} 不在 mcsm.allowed_daemon_hosts 允许列表中"
+                )));
+            }
+        }
         let password = passport.password.as_str();
         let mut path = url.path().trim_end_matches('/').to_string();
         if path.contains("{password}") {
@@ -380,10 +413,8 @@ impl McsmClient {
         {
             let mut pairs = url.query_pairs_mut();
             pairs.append_pair("overwrite", "true");
-            // The strict requirement is that every request carries both the
-            // XMLHttpRequest marker and an apikey parameter. The daemon ignores
-            // the panel key, but it is harmless and keeps the audit uniform.
-            pairs.append_pair("apikey", &self.api_key);
+            // Never send the panel administrator API key to the Daemon host.
+            // The one-time passport password is the only credential needed.
         }
         Ok(url)
     }
@@ -540,7 +571,11 @@ impl McsmClient {
             return Err(error);
         }
 
-        let deadline = tokio::time::Instant::now() + self.timeout.max(Duration::from_secs(1_800));
+        let download_timeout = self
+            .timeout
+            .max(Duration::from_secs(300))
+            .min(Duration::from_secs(900));
+        let deadline = tokio::time::Instant::now() + download_timeout;
         let target = file_name.trim_start_matches('/');
         let mut seen = false;
         let mut last_progress = 0_u64;
@@ -922,8 +957,13 @@ impl McsmClient {
             let total = data.total;
             let count = data.items.len();
             entries.extend(data.items);
-            if count == 0 || entries.len() as u64 >= total || page >= 10_000 {
+            if count == 0 || entries.len() as u64 >= total {
                 break;
+            }
+            if page >= 200 {
+                return Err(McsmError::File(
+                    "目录文件过多，超过 200 页分页上限".to_string(),
+                ));
             }
             page = page.saturating_add(1);
         }
@@ -957,23 +997,25 @@ impl McsmClient {
 /// MCSM's file routes use per-operation cooldowns. All panel calls share a
 /// single pacing gate inside this process so concurrent tasks cannot burst the
 /// same endpoint at once.
-static PANEL_GATE: LazyLock<tokio::sync::Mutex<Option<Instant>>> =
-    LazyLock::new(|| tokio::sync::Mutex::new(None));
+static PANEL_GATE: LazyLock<tokio::sync::Mutex<Instant>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(Instant::now()));
 
 async fn wait_for_panel_slot(interval: Duration) {
-    let mut last = PANEL_GATE.lock().await;
-    if let Some(previous) = *last {
-        let elapsed = previous.elapsed();
-        if elapsed < interval {
-            let wait = interval - elapsed;
-            tracing::debug!(
-                wait_ms = wait.as_millis(),
-                "MCSM 面板 API 节流等待，避免触发操作冷却"
-            );
-            tokio::time::sleep(wait).await;
-        }
+    let now = Instant::now();
+    let slot = {
+        let mut next = PANEL_GATE.lock().await;
+        let slot = (*next).max(now);
+        *next = slot + interval;
+        slot
+    };
+    if slot > now {
+        let wait = slot - now;
+        tracing::debug!(
+            wait_ms = wait.as_millis(),
+            "MCSM 面板 API 节流等待，避免触发操作冷却"
+        );
+        tokio::time::sleep(wait).await;
     }
-    *last = Some(Instant::now());
 }
 
 fn is_retryable_upload_error(error: &McsmError) -> bool {
@@ -1133,6 +1175,8 @@ mod tests {
             api_min_interval_ms: 0,
             api_retry_attempts: 4,
             url_download_threshold_mb: 8,
+            allowed_daemon_hosts: Vec::new(),
+            cleanup_max_files: 5,
         }
     }
 

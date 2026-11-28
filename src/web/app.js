@@ -285,6 +285,10 @@
   async function api(path, options) {
     var opts = options || {};
     var headers = Object.assign({ 'Accept': 'application/json' }, opts.headers || {});
+    var csrf = cookieValue('mcsm_csrf');
+    if (csrf) {
+      headers['X-CSRF-Token'] = csrf;
+    }
     if (opts.body) {
       headers['Content-Type'] = 'application/json';
     }
@@ -303,6 +307,18 @@
       throw new Error(message);
     }
     return data;
+  }
+
+  function cookieValue(name) {
+    var prefix = name + '=';
+    var parts = String(document.cookie || '').split(';');
+    for (var index = 0; index < parts.length; index += 1) {
+      var part = parts[index].trim();
+      if (part.indexOf(prefix) === 0) {
+        return decodeURIComponent(part.slice(prefix.length));
+      }
+    }
+    return '';
   }
 
   function scheduleRefresh(delay) {
@@ -1637,7 +1653,9 @@
         accept_invalid_certs: els.settingsInsecure.checked,
         api_min_interval_ms: apiInterval,
         api_retry_attempts: apiRetries,
-        url_download_threshold_mb: urlThreshold
+        url_download_threshold_mb: urlThreshold,
+        allowed_daemon_hosts: config.mcsm.allowed_daemon_hosts || [],
+        cleanup_max_files: config.mcsm.cleanup_max_files == null ? 5 : config.mcsm.cleanup_max_files
       },
       github: {
         api_base: githubApi,
@@ -1691,7 +1709,9 @@
         accept_invalid_certs: Boolean(config.mcsm.accept_invalid_certs),
         api_min_interval_ms: config.mcsm.api_min_interval_ms == null ? 800 : config.mcsm.api_min_interval_ms,
         api_retry_attempts: config.mcsm.api_retry_attempts == null ? 4 : config.mcsm.api_retry_attempts,
-        url_download_threshold_mb: config.mcsm.url_download_threshold_mb == null ? 8 : config.mcsm.url_download_threshold_mb
+        url_download_threshold_mb: config.mcsm.url_download_threshold_mb == null ? 8 : config.mcsm.url_download_threshold_mb,
+        allowed_daemon_hosts: config.mcsm.allowed_daemon_hosts || [],
+        cleanup_max_files: config.mcsm.cleanup_max_files == null ? 5 : config.mcsm.cleanup_max_files
       },
       github: {
         api_base: config.github.api_base,

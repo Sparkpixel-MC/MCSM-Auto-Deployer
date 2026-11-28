@@ -358,6 +358,8 @@ accept_invalid_certs = false     # 仅自签名内网建议开启
 api_min_interval_ms = 800        # 面板 API 最小间隔；并发部署可调到 1000–1500
 api_retry_attempts = 4           # 冷却 / Daemon 5xx 上传的总尝试次数（1–10）
 url_download_threshold_mb = 8    # 文件达到此大小改用 Daemon URL 下载；0 关闭
+allowed_daemon_hosts = []        # 可选：限制 passport 返回的 Daemon 主机，空表示不限制
+cleanup_max_files = 5            # 单次 cleanup_old 最多删除的文件数
 
 [github]
 token = ""                       # 可留空；建议配置 PAT 提高限额
@@ -455,15 +457,17 @@ SSO 认证成功只代表身份有效；用户还必须出现在与 `config.toml
 {
   "users": [
     "user-sub-1",
-    { "sub": "user-sub-2", "name": "User Two" }
+    { "sub": "user-sub-2", "name": "User Two", "role": "viewer" }
   ]
 }
 ```
 
 - `sub` 必须与 UserInfo 返回的 `sub` 完全一致，区分大小写。
 - `name` 仅作说明，当前不参与鉴权。
+- 可选 `role`：`viewer` 只读，不能写配置、部署或重启；`operator` / `admin` 可写；字符串数组项默认 `admin`。
 - 文件必须与启动参数 `--config` 使用的配置文件在同一目录；例如 `config.local.toml` 对应同目录的 `authuser.json`。
 - 文件缺失、JSON 无效或没有有效 `sub` 时，所有 SSO 用户都会被拒绝，不会降级放行。
+- 所有写请求还必须通过 CSRF 双提交校验（`mcsm_csrf` Cookie + `X-CSRF-Token`）；浏览器 UI 已自动携带，脚本调用 API 时需自行读取 Cookie 并加头。
 - 每次请求都会重新读取该文件，修改后无需重启或重新登录即可生效。
 - 无权限页面是 M3 风格 403；`/api/*` 返回 JSON：
 
@@ -602,7 +606,7 @@ X-Requested-With: XMLHttpRequest
 第二步，Daemon：
 
 ```
-POST {daemon}/upload/{password}?overwrite=true&apikey=...
+POST {daemon}/upload/{password}?overwrite=true
 X-Requested-With: XMLHttpRequest
 Content-Type: multipart/form-data
 
@@ -634,6 +638,11 @@ file=@artifact.jar
 - 仓库中的 `config.toml` 只保存占位示例；真实配置请放在 `config.local.toml`（已被 `.gitignore` 忽略），并保持 `chmod 600`。
 - SSO 日志只记录缺失字段名或错误类型，不记录 client_secret、access_token、session id 或 user sub。
 - `authuser.json` 是本地访问控制文件，建议 `chmod 600` 并保持不提交；`sub` 不匹配与文件损坏都会拒绝访问。
+- `/api/*` 写请求要求 CSRF Token；所有页面响应带 CSP、`X-Frame-Options: DENY`、`Referrer-Policy` 等安全头。管理台已移除 Tailwind/DaisyUI/Google Fonts 第三方 CDN，只使用嵌入式资源。
+- 直传 Daemon 不再携带面板 API Key；MCSM Daemon 的 `/upload/{password}` 以一次性 passport 鉴权（源码 `http_router.ts` 不读取 apikey），面板 API Key 只发给面板。
+- MCSM HTTP 客户端只允许同一主机的重定向（最多 3 次），允许 HTTP→HTTPS 同主机跳转，但拒绝跨主机重定向。
+- 可通过 `mcsm.allowed_daemon_hosts` 限制 passport 返回的 Daemon 主机。
+- 配置文件与状态文件采用临时文件 + 备份替换；配置/状态临时文件在 Unix 上以 0600 创建。
 - 如果密钥曾经进入 Git 历史，必须立即在对应平台轮换，并用 `git filter-repo` / BFG 清理历史；仅删除当前文件或加入 `.gitignore` 不能撤回历史中的密钥。
 - Web UI 从不接收真实密钥；GET 配置时密钥永远为空。
 - 建议使用最小权限的 MCSM 子账号 API Key，只授予目标实例的文件/实例权限。

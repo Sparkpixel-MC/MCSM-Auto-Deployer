@@ -22,6 +22,7 @@ lcov.info
 /data/
 *.toml.tmp
 *.log
+/config.toml
 /config.local.toml
 /config.*.toml
 /authuser.json

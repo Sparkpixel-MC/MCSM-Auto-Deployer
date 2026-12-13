@@ -1,4 +1,4 @@
-//! Embedded single-page Material Design 3 dashboard.
+//! Embedded single-page dashboard.
 
 use axum::body::Body;
 use axum::extract::Request;

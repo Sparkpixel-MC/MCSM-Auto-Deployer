@@ -1,6 +1,6 @@
 # MCSM-Auto-Deployer
 
-面向 Minecraft 生态的通用自动部署工具：从 GitHub Releases、Modrinth、CurseForge 或 SpigotMC 获取更新，下载并完成 SHA-256 校验，再通过 **MCSManager 的两步上传协议** 直接上传到 Daemon。支持上传前清理旧版、批量部署以及指定时间统一重启。后端使用 Rust（Axum + Tokio），前端是一套嵌入二进制的 **Material Design 3** 可视化控制台。
+面向 Minecraft 生态的通用自动部署工具：从 GitHub Releases、Modrinth、CurseForge 或 SpigotMC 获取更新，下载并完成 SHA-256 校验，再通过 **MCSManager 的两步上传协议** 直接上传到 Daemon。支持上传前清理旧版、批量部署以及指定时间统一重启。后端使用 Rust（Axum + Tokio），前端是一套嵌入二进制的可视化控制台。
 
 编译产物是单一静态二进制，部署时不需要 Node.js、数据库或额外运行时。
 
@@ -25,11 +25,11 @@
 - 单任务仍支持直接重启、「停止 → 等待停止 → 启动」两种即时策略。
 - 配置热更新、任务增删改、立即检查、立即更新、实时 SSE 日志。
 - **单点登录（SSO）**：OAuth 2.0 / OIDC 授权码登录，无本地账号体系；只有 `authuser.json` 中列出的 `sub` 才能访问后台，未认证/无权限请求统一 403。
-- Material Design 3 深色大屏：M3 色调表面、角色色板、形状/动效令牌、状态层、Assist Chip、FAB、Dialog、Snackbar。
+- 简洁的控制台界面：浅色 / 深色外观自动跟随系统，卡片式任务面板、底部黑色终端样式的可折叠日志区、设置与批量部署使用弹出面板。
 
 ## 界面
 
-控制台按 1080p 设计，顶部为系统状态和全局操作，中部为任务卡片，底部为可折叠 SSE 日志终端。任务类型通过不同颜色的 Chip 区分，每张卡片展示：
+控制台按 1080p 设计，顶部为系统状态和全局操作，中部为任务卡片，底部为可折叠 SSE 日志终端。任务类型与来源平台以标签标注，每张卡片展示：
 
 - 类型（核心 / 插件 / 模组 / 其他）与来源平台
 - 目标实例与实例内路径
@@ -61,7 +61,7 @@ GitHub / Modrinth / CurseForge / Spigot
   MCSManager 实例
         ▲
         │ 统一重启队列（持久化 + 定时执行）
-  Axum API + SSE ──► 嵌入式 M3 Web 控制台
+  Axum API + SSE ──► 嵌入式 Web 控制台
 ```
 
 仓库与核心目录：
@@ -72,7 +72,7 @@ scripts/run-windows.ps1                Windows 本地构建辅助脚本
 scripts/run-windows.cmd                Windows 一键启动入口
 
 src/
-├── auth/             SSO 路由、会话、OAuth/OIDC 客户端、M3 认证页面
+├── auth/             SSO 路由、会话、OAuth/OIDC 客户端、认证页面
 │   ├── mod.rs
 │   ├── middleware.rs
 │   ├── pages.rs
@@ -95,7 +95,7 @@ src/
 │   ├── curseforge.rs CurseForge v1
 │   └── spigot.rs     SpigotMC via Spiget
 └── web/
-    ├── index.html    Material Design 3 单页界面
+    ├── index.html    单页界面（样式内联）
     └── app.js        原生 JS 交互
 ```
 
@@ -424,7 +424,7 @@ cleanup_regex = '^EssentialsX-.*\.jar$'
 #### 行为
 
 - 未认证访问 `/`：SSO 配置完整时显示「正在尝试连接单点登录」过渡页，并自动跳转 `/auth/login`；配置缺失时显示「单点登录尚未配置」提示页（HTTP 200）。
-- 未认证访问其他页面：返回 M3 风格 403 页面，不会自动重定向。
+- 未认证访问其他页面：返回 403 页面，不会自动重定向。
 - 未认证访问 `/api/*`：返回 403 JSON，例如：
 
 ```json
@@ -437,7 +437,7 @@ cleanup_regex = '^EssentialsX-.*\.jar$'
 {"error":"单点登录尚未配置","code":"sso_not_configured"}
 ```
 
-- 回调失败、用户取消、Token/UserInfo 错误：显示 M3 风格失败页，可点击「重试」。
+- 回调失败、用户取消、Token/UserInfo 错误：显示失败页，可点击「重试」。
 - 会话有效期由 `session_ttl_seconds` 控制；会话保存在进程内存中，使用 HttpOnly + SameSite=Lax Cookie，HTTPS（或 `X-Forwarded-Proto: https`）时附加 Secure。
 - `/auth/logout` 清除本地会话，并按配置跳转 `logout_url`。
 
@@ -469,7 +469,7 @@ SSO 认证成功只代表身份有效；用户还必须出现在与 `config.toml
 - 文件缺失、JSON 无效或没有有效 `sub` 时，所有 SSO 用户都会被拒绝，不会降级放行。
 - 所有写请求还必须通过 CSRF 双提交校验（`mcsm_csrf` Cookie + `X-CSRF-Token`）；浏览器 UI 已自动携带，脚本调用 API 时需自行读取 Cookie 并加头。
 - 每次请求都会重新读取该文件，修改后无需重启或重新登录即可生效。
-- 无权限页面是 M3 风格 403；`/api/*` 返回 JSON：
+- 无权限页面是 403；`/api/*` 返回 JSON：
 
 ```json
 {"error":"当前 SSO 用户无权访问后台","code":"no_permission"}
@@ -551,7 +551,7 @@ asset_regex = '^fabric-api-.*\.jar$'
 
 ## 网页使用说明
 
-1. **新增任务**：右下角 FAB。
+1. **新增任务**：点击「更新通道」标题右侧的「新建任务」按钮。
 2. **选择来源平台**：GitHub / Modrinth / CurseForge / SpigotMC。来源标识会随平台切换提示（`owner/repo`、项目 slug、数字项目 ID 或 Spigot 资源 ID）。
 3. **选择任务类型**：核心 / 插件 / 模组 / 其他。选择「自动识别」时：
    - 目标以 `.jar` 结尾且不在 `/plugins/`、`/mods/` 下 → 核心；

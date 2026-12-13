@@ -3,7 +3,7 @@ name = "mcsm-auto-deployer"
 version = "1.2.0"
 edition = "2021"
 rust-version = "1.80"
-description = "Material Design 3 deployment dashboard for Minecraft artifacts from GitHub, Modrinth, CurseForge and Spigot via MCSManager"
+description = "Deployment dashboard for Minecraft artifacts from GitHub, Modrinth, CurseForge and Spigot via MCSManager"
 license = "MIT"
 
 [dependencies]

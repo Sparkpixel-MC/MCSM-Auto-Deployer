@@ -234,7 +234,7 @@
       });
     });
 
-    Array.prototype.forEach.call(document.querySelectorAll('dialog.m3-dialog'), function (dialog) {
+    Array.prototype.forEach.call(document.querySelectorAll('dialog.sheet'), function (dialog) {
       dialog.addEventListener('click', function (event) {
         if (event.target === dialog) {
           dialog.close();
@@ -566,20 +566,21 @@
     if (phase === 'error' && task.last_error) {
       error = '<div class="card-error" title="' + esc(task.last_error) + '">' + icon('alert') + '<span>' + esc(task.last_error) + '</span></div>';
     }
-    var spinner = busy ? '<span class="loading loading-spinner" style="width:14px;height:14px;border-width:2px"></span>' : icon('download', 'icon-sm');
+    var spinner = busy ? '<span class="spinner spinner-sm"></span>' : icon('download', 'icon-sm');
     var statusDot = ACTIVE_PHASES[phase] || busy
-      ? '<span class="loading loading-spinner" style="width:9px;height:9px;border-width:1.5px"></span>'
+      ? '<span class="spinner spinner-xs"></span>'
       : '<span class="status-dot" aria-hidden="true"></span>';
 
     return '<article class="task-card" data-id="' + esc(task.id) + '" data-phase="' + esc(phase) + '" data-disabled="' + (task.enabled ? 'false' : 'true') + '">'
       + '<div class="task-top">'
       +   '<div class="type-emblem type-' + category + '" aria-hidden="true">' + icon(iconName) + '</div>'
       +   '<div class="task-title-block">'
-      +     '<div class="task-title-row"><h3 class="task-name" title="' + esc(task.name) + '">' + esc(task.name) + '</h3>'
-      +       '<span class="type-chip type-' + category + '">' + esc(categoryLabel) + '</span>'
-      +       '<span class="type-chip type-other">' + esc(providerLabel) + '</span></div>'
-      +     '<a class="repo-link" href="' + esc(sourceHref) + '" target="_blank" rel="noopener noreferrer" title="打开 ' + esc(providerLabel) + ' 来源">'
+      +     '<div class="task-title-row"><h3 class="task-name" title="' + esc(task.name) + '">' + esc(task.name) + '</h3></div>'
+      +     '<div class="task-sub-row">'
+      +       '<a class="repo-link" href="' + esc(sourceHref) + '" target="_blank" rel="noopener noreferrer" title="打开 ' + esc(providerLabel) + ' 来源">'
       +       icon(sourceIconName, 'icon-sm') + '<span class="truncate">' + esc(sourceValue) + '</span>' + icon('external', 'icon-sm') + '</a>'
+      +       '<span class="type-chip">' + esc(categoryLabel) + '</span>'
+      +       '<span class="type-chip">' + esc(providerLabel) + '</span></div>'
       +   '</div>'
       +   '<span class="status-chip tone-' + esc(meta.tone) + '">' + statusDot + '<span>' + esc(meta.label) + '</span></span>'
       + '</div>'
@@ -601,8 +602,8 @@
       +   '<div class="card-actions">'
       +     '<button type="button" class="icon-btn" data-action="process" data-id="' + esc(task.id) + '" title="查看部署过程" aria-label="查看部署过程">' + icon('activity', 'icon-sm') + '</button>'
       +     '<button type="button" class="icon-btn" data-action="check" data-id="' + esc(task.id) + '" title="立即检查" aria-label="立即检查"' + actionDisabled + '>' + icon('refresh', 'icon-sm') + '</button>'
-      +     '<button type="button" class="m3-btn m3-btn-filled" data-action="update" data-id="' + esc(task.id) + '"' + actionDisabled + '>' + spinner + '<span>' + (busy && !ACTIVE_PHASES[phase] ? '处理中' : '立即更新') + '</span></button>'
-      +     '<button type="button" class="m3-btn m3-btn-text" data-action="edit" data-id="' + esc(task.id) + '">编辑</button>'
+      +     '<button type="button" class="btn btn-primary" data-action="update" data-id="' + esc(task.id) + '"' + actionDisabled + '>' + spinner + '<span>' + (busy && !ACTIVE_PHASES[phase] ? '处理中' : '立即更新') + '</span></button>'
+      +     '<button type="button" class="btn btn-ghost" data-action="edit" data-id="' + esc(task.id) + '">编辑</button>'
       +   '</div>'
       + '</div>'
       + '</article>';
@@ -735,7 +736,7 @@
   function emptyStateHtml(kind, title, copy, actionLabel, action) {
     var iconName = kind === 'filter' ? 'package' : 'rocket';
     var button = action
-      ? '<button type="button" class="m3-btn m3-btn-tonal" data-action="' + action + '">' + (action === 'add' ? icon('plus', 'icon-sm') : '') + actionLabel + '</button>'
+      ? '<button type="button" class="btn btn-secondary" data-action="' + action + '">' + (action === 'add' ? icon('plus', 'icon-sm') : '') + actionLabel + '</button>'
       : '';
     return '<div class="empty-state">'
       + '<div class="empty-icon" aria-hidden="true">' + icon(iconName) + '</div>'
@@ -749,10 +750,10 @@
     els.taskGrid.setAttribute('data-signature', '');
     els.taskGrid.setAttribute('aria-busy', 'false');
     els.taskGrid.innerHTML = '<div class="empty-state">'
-      + '<div class="empty-icon" style="color:var(--md-error);background:var(--md-error-container)">' + icon('alert') + '</div>'
+      + '<div class="empty-icon is-error">' + icon('alert') + '</div>'
       + '<h3 class="empty-title">后台服务不可达</h3>'
       + '<p class="empty-copy">' + esc(message) + '</p>'
-      + '<button type="button" class="m3-btn m3-btn-tonal" data-action="retry">重试连接</button>'
+      + '<button type="button" class="btn btn-secondary" data-action="retry">重试连接</button>'
       + '</div>';
   }
 
@@ -843,7 +844,7 @@
       var status = step.status || 'pending';
       var marker;
       if (status === 'active') {
-        marker = '<span class="loading loading-spinner" style="width:13px;height:13px;border-width:1.5px"></span>';
+        marker = '<span class="spinner spinner-sm"></span>';
       } else {
         var markerIcon = status === 'done' ? 'check' : (status === 'failed' ? 'alert' : (status === 'skipped' ? 'info' : 'clock'));
         marker = icon(markerIcon, 'icon-sm');
@@ -1208,7 +1209,7 @@
         + '<span class="scheduled-icon" aria-hidden="true">' + icon(pending ? 'clock' : (failed ? 'alert' : 'check')) + '</span>'
         + '<span class="scheduled-main"><span class="scheduled-title">' + esc(restart.instance_label || shortId(restart.instance_uuid)) + ' · ' + esc(statusLabels[restart.status] || restart.status) + '</span>'
         + '<span class="scheduled-meta" title="' + esc(subtitle) + '">' + esc(subtitle) + '</span></span>'
-        + (pending ? '<button type="button" class="m3-btn m3-btn-text compact" data-cancel-restart="' + esc(restart.id) + '">取消</button>' : '')
+        + (pending ? '<button type="button" class="btn btn-ghost btn-sm" data-cancel-restart="' + esc(restart.id) + '">取消</button>' : '')
         + '</div>';
     }).join('');
   }

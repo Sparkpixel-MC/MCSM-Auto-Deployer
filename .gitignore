@@ -22,7 +22,8 @@ lcov.info
 /data/
 *.toml.tmp
 *.log
-/config.toml
+# 仓库保留一份不含真实凭据的示例配置；本地真实配置用 config.local.toml
+!/config.toml
 /config.local.toml
 /config.*.toml
 /authuser.json

@@ -1,0 +1,220 @@
+# =============================================================================
+# MCSM-Auto-Deployer 配置示例
+#
+# 使用方法：
+#   1. 复制本文件为 config.local.toml（已被 .gitignore 忽略）
+#        cp config.toml config.local.toml && chmod 600 config.local.toml
+#   2. 至少替换以下占位符：
+#        mcsm.base_url / mcsm.api_key
+#        每个任务的 mcsm_daemon_id / mcsm_instance_uuid
+#   3. 启动：
+#        ./mcsm-auto-deployer --config config.local.toml
+#
+# 说明：
+#   - 本文件会被程序读取后规范化（去空白、补全默认值）并严格校验，
+#     校验失败时进程会拒绝启动并输出具体字段错误。
+#   - 若启用 SSO，还需在同目录放置 authuser.json（见文件末尾说明）。
+# =============================================================================
+
+[server]
+# 控制台监听地址。对外暴露时建议置于反向代理之后并启用 HTTPS。
+bind = "0.0.0.0:8080"
+# 轮询间隔（秒），取值 30 - 86400；过小会耗尽 GitHub API 限额。
+poll_interval_secs = 600
+# 运行状态文件，必须是相对路径且不能包含 ..。
+state_file = "data/state.json"
+# 内存中保留的日志条数。
+log_history = 500
+
+[mcsm]
+# MCSManager 面板地址（不要以 / 结尾）。
+base_url = "http://127.0.0.1:23333"
+# 面板「用户设置」中生成的 API Key。
+api_key = "YOUR_MCSM_API_KEY"
+# 面板 API 请求超时（秒），不能小于 10。
+timeout_secs = 180
+# 部署后如何重启实例：restart = 直接重启；stop_then_open = 先停止再启动。
+restart_mode = "restart"
+# 可选：覆盖 Daemon 的协议。面板走 HTTPS 而 Daemon 走内网 HTTP 时使用。
+# 留空则沿用 base_url 的协议。只能是 http 或 https。
+daemon_scheme = "http"
+# 是否接受无效的 TLS 证书（仅用于自签名证书的内网环境）。
+accept_invalid_certs = false
+# 面板 API 调用最小间隔（毫秒），降低触发面板冷却限制的概率，最大 5000。
+api_min_interval_ms = 800
+# 遇到面板冷却错误时的重试次数，取值 1 - 10。
+api_retry_attempts = 4
+# 文件达到该大小（MB）时改用 MCSM 的 URL 下载接口，0 表示禁用。
+url_download_threshold_mb = 8
+# 可选：只接受这些 Daemon 主机名/IP（由身份票据返回）。留空表示保持旧行为。
+allowed_daemon_hosts = []
+# 目录清理时单次最多删除的文件数，取值 1 - 100。
+cleanup_max_files = 5
+
+[github]
+api_base = "https://api.github.com"
+# 可选：GitHub Token（只读 public repo 权限即可），用于提高 API 限额。
+token = ""
+user_agent = "MCSM-Auto-Deployer/1.2.0"
+
+[providers]
+# 非 GitHub 来源的公共配置。
+modrinth_base = "https://api.modrinth.com/v2"
+curseforge_base = "https://api.curseforge.com/v1"
+# 使用 CurseForge 来源的任务必须填写。
+curseforge_api_key = ""
+spiget_base = "https://api.spiget.org/v2"
+user_agent = "MCSM-Auto-Deployer/1.2.0"
+
+# =============================================================================
+# 任务
+#
+# 通用字段：
+#   id                   任务标识；留空会自动由 name 生成，需全局唯一。
+#   name                 显示名称。
+#   category             可选：core | plugin | mod | other；省略时按目标路径推断。
+#   enabled              是否参与轮询。
+#   source_type          github | modrinth | curseforge | spigot。
+#   source               github: owner/repo；modrinth: slug/ID；
+#                        curseforge: 数字项目 ID；spigot: 数字资源 ID。
+#   asset_regex          GitHub 资产文件名正则；github 来源必填。
+#   include_prerelease   是否包含预发布版本。
+#   game_versions        Modrinth/CurseForge 版本过滤，留空不筛选。
+#   loaders              Modrinth/CurseForge 加载器过滤，留空不筛选。
+#   mcsm_daemon_id       面板中的节点（Daemon）UUID。
+#   mcsm_instance_uuid   面板中的实例 UUID。
+#   mcsm_target_path     实例内目标路径；以 / 结尾表示目录。
+#   restart              部署后是否重启实例。
+#   restart_mode         可选：覆盖全局 mcsm.restart_mode。
+#   cleanup_old          上传前删除旧文件；此时目标必须是目录。
+#   cleanup_regex        旧文件匹配正则，用于清理被手工改名的文件。
+# =============================================================================
+
+# --- GitHub 来源：服务端核心 ------------------------------------------------
+[[tasks]]
+id = "lophine-core"
+name = "Lophine 服务端核心"
+category = "core"
+enabled = true
+source_type = "github"
+source = "LophineLabs/Lophine"
+asset_regex = '^lophine-.*\.jar$'
+include_prerelease = false
+game_versions = []
+loaders = []
+mcsm_daemon_id = "YOUR_DAEMON_UUID"
+mcsm_instance_uuid = "YOUR_INSTANCE_UUID"
+mcsm_target_path = "/server.jar"
+restart = true
+restart_mode = "restart"
+cleanup_old = false
+cleanup_regex = ""
+
+# --- GitHub 来源：插件 -------------------------------------------------------
+[[tasks]]
+id = "essentialsx-plugin"
+name = "EssentialsX 基础插件"
+category = "plugin"
+enabled = false
+source_type = "github"
+source = "EssentialsX/Essentials"
+asset_regex = '^EssentialsX-.*\.jar$'
+include_prerelease = false
+game_versions = []
+loaders = []
+mcsm_daemon_id = "YOUR_DAEMON_UUID"
+mcsm_instance_uuid = "YOUR_INSTANCE_UUID"
+mcsm_target_path = "/plugins/"
+restart = true
+cleanup_old = true
+cleanup_regex = '^EssentialsX-.*\.jar$'
+
+# --- Modrinth 来源：模组 -----------------------------------------------------
+[[tasks]]
+id = "fabric-api-mod"
+name = "Fabric API"
+category = "mod"
+enabled = false
+source_type = "modrinth"
+# Modrinth 项目 slug 或 project ID。
+source = "fabric-api"
+asset_regex = '^fabric-api-.*\.jar$'
+include_prerelease = false
+game_versions = ["1.21.1"]
+loaders = ["fabric"]
+mcsm_daemon_id = "YOUR_DAEMON_UUID"
+mcsm_instance_uuid = "YOUR_INSTANCE_UUID"
+mcsm_target_path = "/mods/"
+restart = true
+cleanup_old = true
+cleanup_regex = '^fabric-api-.*\.jar$'
+
+# --- CurseForge 来源：插件 ---------------------------------------------------
+[[tasks]]
+id = "curseforge-example-plugin"
+name = "CurseForge 示例插件"
+category = "plugin"
+enabled = false
+source_type = "curseforge"
+# 数字项目 ID，例如 306612。
+source = "306612"
+asset_regex = '.*\.jar$'
+include_prerelease = false
+game_versions = []
+loaders = []
+mcsm_daemon_id = "YOUR_DAEMON_UUID"
+mcsm_instance_uuid = "YOUR_INSTANCE_UUID"
+mcsm_target_path = "/plugins/"
+restart = true
+cleanup_old = true
+cleanup_regex = '.*\.jar$'
+
+# --- Spigot 来源：插件 -------------------------------------------------------
+[[tasks]]
+id = "spigot-example-plugin"
+name = "Spigot 示例插件"
+category = "plugin"
+enabled = false
+source_type = "spigot"
+# 数字 Spigot 资源 ID，例如 9089。
+source = "9089"
+asset_regex = '.*\.jar$'
+include_prerelease = false
+game_versions = []
+loaders = []
+mcsm_daemon_id = "YOUR_DAEMON_UUID"
+mcsm_instance_uuid = "YOUR_INSTANCE_UUID"
+mcsm_target_path = "/plugins/"
+restart = true
+cleanup_old = true
+cleanup_regex = '.*\.jar$'
+
+# =============================================================================
+# 单点登录（SSO）
+#
+# 当前支持 OAuth 2.0 / OIDC 授权码流程。
+# 启用后必须替换所有占位符；占位值（YOUR_*、your-host、sso.example.com 等）
+# 会被视为未配置，控制台显示配置提示页，/api/* 返回 403。
+#
+# 认证成功后，用户 sub 还必须出现在与配置文件同目录的 authuser.json 中：
+#   ["user-sub-1", "user-sub-2"]
+# 或：
+#   { "users": [ "user-sub-1", { "sub": "user-sub-2", "name": "User Two", "role": "viewer" } ] }
+# 可选 role：viewer 只读；operator / admin 可写。
+# 建议 chmod 600 authuser.json，该文件已被 .gitignore 忽略。
+# =============================================================================
+[sso]
+enabled = false
+# oidc | oauth2
+protocol = "oidc"
+authorize_url = "https://sso.example.com/authorize"
+token_url = "https://sso.example.com/token"
+userinfo_url = "https://sso.example.com/userinfo"
+logout_url = "https://sso.example.com/logout"
+client_id = "YOUR_CLIENT_ID"
+client_secret = "YOUR_CLIENT_SECRET"
+# 必须与 SSO 后台登记的回调地址完全一致。
+redirect_uri = "https://your-host/auth/callback"
+scope = "openid profile"
+# 会话有效期（秒），取值 60 - 604800。
+session_ttl_seconds = 3600

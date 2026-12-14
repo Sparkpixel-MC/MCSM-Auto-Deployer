@@ -1,0 +1,20 @@
+{
+  "users": [
+    "YOUR_SSO_SUB",
+    {
+      "sub": "YOUR_VIEWER_SUB",
+      "name": "Read-only User",
+      "role": "viewer"
+    },
+    {
+      "sub": "YOUR_OPERATOR_SUB",
+      "name": "Operator User",
+      "role": "operator"
+    },
+    {
+      "sub": "YOUR_ADMIN_SUB",
+      "name": "Admin User",
+      "role": "admin"
+    }
+  ]
+}

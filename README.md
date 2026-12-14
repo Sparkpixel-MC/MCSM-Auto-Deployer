@@ -445,6 +445,8 @@ cleanup_regex = '^EssentialsX-.*\.jar$'
 
 SSO 认证成功只代表身份有效；用户还必须出现在与 `config.toml` 同级的 `authuser.json` 中，才允许访问后台、调用 `/api/*` 和修改配置。
 
+仓库根目录跟踪的 `authuser.json` 只保存占位示例（不含真实 `sub`）；实际部署时请在同目录的 `authuser.json` 中替换占位值，并避免把真实用户标识提交到 Git（可通过 `git update-index --skip-worktree authuser.json` 或仅在生产机本地修改配置与用户列表来隔离）。
+
 支持两种格式：
 
 ```json
@@ -475,7 +477,7 @@ SSO 认证成功只代表身份有效；用户还必须出现在与 `config.toml
 {"error":"当前 SSO 用户无权访问后台","code":"no_permission"}
 ```
 
-- 建议设置文件权限为 `chmod 600 authuser.json`，不要提交到 Git（仓库已忽略该文件）。
+- 建议设置文件权限为 `chmod 600 authuser.json`；仓库中的 `authuser.json` 仅含占位示例，不要把真实 `sub` 提交到 Git。
 
 #### 配置要求
 
@@ -637,7 +639,7 @@ file=@artifact.jar
   - 不把面板 API Key 暴露给公网。
 - 仓库中的 `config.toml` 只保存占位示例；真实配置请放在 `config.local.toml`（已被 `.gitignore` 忽略），并保持 `chmod 600`。
 - SSO 日志只记录缺失字段名或错误类型，不记录 client_secret、access_token、session id 或 user sub。
-- `authuser.json` 是本地访问控制文件，建议 `chmod 600` 并保持不提交；`sub` 不匹配与文件损坏都会拒绝访问。
+- `authuser.json` 是本地访问控制文件，建议 `chmod 600`；仓库中的示例只含占位符，真实 `sub` 不要提交；`sub` 不匹配与文件损坏都会拒绝访问。
 - `/api/*` 写请求要求 CSRF Token；所有页面响应带 CSP、`X-Frame-Options: DENY`、`Referrer-Policy` 等安全头。管理台已移除 Tailwind/DaisyUI/Google Fonts 第三方 CDN，只使用嵌入式资源。
 - 直传 Daemon 不再携带面板 API Key；MCSM Daemon 的 `/upload/{password}` 以一次性 passport 鉴权（源码 `http_router.ts` 不读取 apikey），面板 API Key 只发给面板。
 - MCSM HTTP 客户端只允许同一主机的重定向（最多 3 次），允许 HTTP→HTTPS 同主机跳转，但拒绝跨主机重定向。
@@ -672,7 +674,7 @@ cargo zigbuild --release --target x86_64-unknown-linux-musl
 
 > 当前 GitHub Actions 只负责构建静态二进制并发布 Release，不执行测试；提交前请自行运行 `cargo fmt --check`、`cargo test`，或在单独的 CI 中增加测试作业。
 
-仓库的 `.gitignore` 已忽略 `target/`、`dist/`、`data/`、本地配置（`config.*.toml`，但保留示例 `config.toml`）、日志、IDE 配置和本地浏览器测试目录。
+仓库的 `.gitignore` 已忽略 `target/`、`dist/`、`data/`、本地配置（`config.*.toml`，但保留占位示例 `config.toml` 与 `authuser.json`）、日志、IDE 配置和本地浏览器测试目录。
 
 在 Windows 上，`cargo check` / `cargo test` 同样会触发 `ring` 的 MSVC C 编译；如遇到 D8050，可先执行 `cargo zigbuild --target x86_64-pc-windows-gnu` 验证编译，或使用 WSL/Linux 运行完整测试。只启动应用请用 `scripts/run-windows.cmd`。
 

@@ -26,7 +26,8 @@ lcov.info
 !/config.toml
 /config.local.toml
 /config.*.toml
-/authuser.json
+# 仓库保留一份不含真实 sub 的 authuser.json 占位示例
+!/authuser.json
 *.json.tmp
 *.bak
 .env

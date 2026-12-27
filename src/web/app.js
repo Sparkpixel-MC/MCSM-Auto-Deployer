@@ -11,28 +11,24 @@
     restarting: true
   };
 
-  var PHASE_META = {
-    idle: { label: '待检查', tone: 'neutral' },
-    checking: { label: '检查中', tone: 'busy' },
-    downloading: { label: '下载中', tone: 'busy' },
-    verifying: { label: '校验中', tone: 'busy' },
-    cleaning: { label: '清理旧版', tone: 'busy' },
-    url_downloading: { label: 'URL 下载中', tone: 'busy' },
-    uploading: { label: '上传中', tone: 'busy' },
-    restarting: { label: '重启中', tone: 'busy' },
-    up_to_date: { label: '已是最新', tone: 'ok' },
-    update_available: { label: '发现更新', tone: 'update' },
-    success: { label: '部署成功', tone: 'ok' },
-    error: { label: '异常', tone: 'error' },
-    disabled: { label: '已停用', tone: 'disabled' }
+  // Label and tone of every task phase; the text lives in the catalogue.
+  var PHASE_TONES = {
+    idle: 'neutral',
+    checking: 'busy',
+    downloading: 'busy',
+    verifying: 'busy',
+    cleaning: 'busy',
+    url_downloading: 'busy',
+    uploading: 'busy',
+    restarting: 'busy',
+    up_to_date: 'ok',
+    update_available: 'update',
+    success: 'ok',
+    error: 'error',
+    disabled: 'disabled'
   };
 
-  var CATEGORY_LABEL = {
-    core: '服务端核心',
-    plugin: '插件',
-    mod: '模组',
-    other: '其他'
-  };
+  var KNOWN_STEP_STATUS = /^(pending|active|done|failed|skipped)$/;
 
   var HTML_ESCAPES = {
     '&': '&amp;',
@@ -42,13 +38,33 @@
     "'": '&#39;'
   };
 
+  var ACTIVITY_PING_INTERVAL_MS = 10000;
+  var ACTIVITY_EVENTS = ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart'];
+  var FETCH_TIMEOUT_MS = 15000;
+  var IDLE_WARNING_MS = 60000;
+  var SNACKBAR_MS = 5600;
+
+  // Translations of the dashboard, loaded from /locales/<lang>.json.
+  var I18N = {
+    lang: 'en',
+    messages: {},
+    numberFormat: null,
+    relativeFormat: null,
+    pluralRules: null
+  };
+
   var store = {
     system: null,
     tasks: [],
     config: null,
     meta: null,
+    session: null,
+    lastActivityPing: 0,
+    sessionEnded: false,
+    statusTimer: null,
     filter: 'all',
     pending: new Map(),
+    inFlight: new Set(),
     pendingCheckAll: false,
     checkAllSeenBusy: false,
     checkAllStarted: 0,
@@ -60,15 +76,24 @@
     statusLoading: false,
     statusErrorNotified: false,
     refreshTimer: null,
+    snackQueue: [],
+    snackShowing: false,
     snackTimer: null,
     snackAction: null,
+    snackPaused: false,
     logCollapsed: false,
     seenLogSeq: new Set(),
     seenLogQueue: [],
     logCount: 0,
     logWasConnected: false,
+    logRetries: 0,
     confirmResolver: null,
-    source: null
+    // Difference between the server clock and this device's clock (ms).
+    clockOffset: 0,
+    idleDeadline: 0,
+    idleWarningShown: false,
+    source: null,
+    dialogPointerDownOnBackdrop: false
   };
 
   var els = {};
@@ -79,22 +104,47 @@
     init();
   }
 
-  function init() {
+  async function init() {
     cacheElements();
     bindEvents();
     restoreLogState();
+    I18N.lang = document.documentElement.getAttribute('data-mcsm-lang') || 'en';
+    try {
+      await loadCatalogue(I18N.lang, 0);
+    } catch (error) {
+      // Without the catalogue the page keeps its baked English text and
+      // dynamic messages fall back to their keys; better than a blank page.
+      I18N.messages = {};
+    }
+    document.documentElement.classList.remove('i18n-pending');
+    applyTranslations(document);
+    markCurrentLanguage();
     connectLogs();
     refreshStatus();
     loadConfig();
-    window.setInterval(refreshStatus, 2500);
-    window.setInterval(tickClocks, 1000);
+    loadSession();
+    bindActivityTracking();
+    // The periodic status poll keeps the live view going but must not count
+    // as user activity, otherwise an idle timeout could never fire.
+    store.statusTimer = window.setInterval(function () {
+      refreshStatus({ background: true });
+    }, 2500);
+    window.setInterval(function () { tickClocks(); tickIdle(); }, 1000);
     window.setTimeout(function () {
-      refreshStatus();
+      refreshStatus({ background: true });
     }, 600);
   }
 
   function cacheElements() {
     els.appShell = document.getElementById('appShell');
+    els.userChip = document.getElementById('userChip');
+    els.userAvatar = document.getElementById('userAvatar');
+    els.userName = document.getElementById('userName');
+    els.userRole = document.getElementById('userRole');
+    els.logoutButton = document.getElementById('logoutButton');
+    els.logoutForm = document.getElementById('logoutForm');
+    els.logoutCsrf = document.getElementById('logoutCsrf');
+    els.logoutReason = document.getElementById('logoutReason');
     els.systemChip = document.getElementById('systemChip');
     els.systemChipLabel = document.getElementById('systemChipLabel');
     els.checkAllButton = document.getElementById('checkAllButton');
@@ -111,6 +161,7 @@
     els.taskCountBadge = document.getElementById('taskCountBadge');
     els.taskGrid = document.getElementById('taskGrid');
     els.addTaskButton = document.getElementById('addTaskButton');
+    els.langMenu = document.getElementById('langMenu');
     els.logDock = document.getElementById('logDock');
     els.logBody = document.getElementById('logBody');
     els.logLive = document.getElementById('logLive');
@@ -124,7 +175,6 @@
     els.snackbarClose = document.getElementById('snackbarClose');
     els.processDialog = document.getElementById('processDialog');
     els.processSubtitle = document.getElementById('processSubtitle');
-    els.processCurrent = document.getElementById('processCurrent');
     els.processCurrentText = document.getElementById('processCurrentText');
     els.processRetryChip = document.getElementById('processRetryChip');
     els.processMeta = document.getElementById('processMeta');
@@ -141,6 +191,7 @@
     els.taskSourceError = document.getElementById('taskSourceError');
     els.taskRepo = document.getElementById('taskRepo');
     els.taskRegex = document.getElementById('taskRegex');
+    els.taskRegexError = document.getElementById('taskRegexError');
     els.taskGameVersions = document.getElementById('taskGameVersions');
     els.taskLoaders = document.getElementById('taskLoaders');
     els.taskPlatformFilters = document.getElementById('field-task-platform-filters');
@@ -193,6 +244,9 @@
     els.confirmMessage = document.getElementById('confirmMessage');
     els.confirmAccept = document.getElementById('confirmAccept');
     els.confirmCancel = document.getElementById('confirmCancel');
+    els.idleDialog = document.getElementById('idleDialog');
+    els.idleMessage = document.getElementById('idleMessage');
+    els.idleStayButton = document.getElementById('idleStayButton');
     els.filterButtons = Array.prototype.slice.call(document.querySelectorAll('.filter-chip'));
   }
 
@@ -208,6 +262,7 @@
     els.batchSelectAll.addEventListener('change', toggleAllBatchTasks);
     els.batchTaskList.addEventListener('change', updateBatchSelection);
     els.restartList.addEventListener('click', onRestartListClick);
+    els.idleStayButton.addEventListener('click', staySignedIn);
 
     els.filterButtons.forEach(function (button) {
       button.addEventListener('click', function () {
@@ -234,23 +289,41 @@
       });
     });
 
+    // Close a sheet only on a real click on the backdrop: a text selection
+    // that starts inside the sheet and ends on the backdrop also fires a
+    // click whose target is the dialog, and must not discard the form.
     Array.prototype.forEach.call(document.querySelectorAll('dialog.sheet'), function (dialog) {
+      dialog.addEventListener('pointerdown', function (event) {
+        store.dialogPointerDownOnBackdrop = event.target === dialog;
+      });
       dialog.addEventListener('click', function (event) {
-        if (event.target === dialog) {
+        if (event.target === dialog && store.dialogPointerDownOnBackdrop) {
           dialog.close();
         }
+        store.dialogPointerDownOnBackdrop = false;
       });
     });
 
     els.clearLogsButton.addEventListener('click', clearLogs);
     els.toggleLogsButton.addEventListener('click', toggleLogs);
-    els.snackbarClose.addEventListener('click', hideSnackbar);
+    els.snackbarClose.addEventListener('click', function () {
+      hideSnackbar();
+      nextSnackbar();
+    });
     els.snackbarAction.addEventListener('click', function () {
       var action = store.snackAction;
       hideSnackbar();
       if (typeof action === 'function') {
         action();
       }
+      nextSnackbar();
+    });
+    // Keep the message readable while it is hovered or focused.
+    ['mouseenter', 'focusin'].forEach(function (name) {
+      els.snackbar.addEventListener(name, function () { pauseSnackbar(true); });
+    });
+    ['mouseleave', 'focusout'].forEach(function (name) {
+      els.snackbar.addEventListener(name, function () { pauseSnackbar(false); });
     });
 
     els.confirmAccept.addEventListener('click', function () { resolveConfirm(true); });
@@ -263,13 +336,263 @@
       }
     });
 
+    els.logoutButton.addEventListener('click', function () { signOut(''); });
+
+    document.addEventListener('click', function (event) {
+      if (els.langMenu.open && !els.langMenu.contains(event.target)) {
+        els.langMenu.open = false;
+      }
+    });
+    document.addEventListener('keydown', function (event) {
+      if (event.key === 'Escape' && els.langMenu.open) {
+        els.langMenu.open = false;
+      }
+    });
+
     window.addEventListener('resize', syncLogMetrics);
     window.addEventListener('online', function () { refreshStatus(); });
+    els.logDock.addEventListener('transitionend', syncLogMetrics);
     document.addEventListener('visibilitychange', function () {
       if (!document.hidden) {
         refreshStatus();
       }
     });
+  }
+
+  // Translations -------------------------------------------------------------
+
+  function interpolate(text, params) {
+    if (!params) {
+      return text;
+    }
+    Object.keys(params).forEach(function (name) {
+      text = text.split('{' + name + '}').join(String(params[name]));
+    });
+    return text;
+  }
+
+  function t(key, params) {
+    var text = I18N.messages[key];
+    if (typeof text !== 'string') {
+      // Fall back to the English form, then to the key itself so a gap is
+      // visible rather than silently empty.
+      text = key;
+    }
+    return interpolate(text, params);
+  }
+
+  /// Localised plural: `<key>.<form>` when the language has it, `<key>` otherwise.
+  function tn(key, count, params) {
+    var form = I18N.pluralRules ? I18N.pluralRules.select(count) : 'other';
+    var text = I18N.messages[key + '.' + form];
+    if (typeof text !== 'string') {
+      text = I18N.messages[key];
+    }
+    if (typeof text !== 'string') {
+      text = key;
+    }
+    return interpolate(text, Object.assign({}, params || {}, { n: formatNumber(count) }));
+  }
+
+  function formatNumber(value) {
+    return I18N.numberFormat ? I18N.numberFormat.format(value) : String(value);
+  }
+
+  async function loadCatalogue(lang, attempt) {
+    try {
+      var response = await fetch('/locales/' + encodeURIComponent(lang) + '.json', { cache: 'no-cache' });
+      if (!response.ok) {
+        throw new Error('HTTP ' + response.status);
+      }
+      I18N.messages = await response.json();
+    } catch (error) {
+      if (attempt < 2) {
+        await new Promise(function (resolve) { window.setTimeout(resolve, 400 * (attempt + 1)); });
+        return loadCatalogue(lang, attempt + 1);
+      }
+      throw error;
+    }
+    I18N.lang = lang;
+    try {
+      I18N.numberFormat = new Intl.NumberFormat(lang);
+      I18N.relativeFormat = new Intl.RelativeTimeFormat(lang, { numeric: 'auto' });
+      I18N.pluralRules = new Intl.PluralRules(lang);
+    } catch (error) {
+      I18N.numberFormat = null;
+      I18N.relativeFormat = null;
+      I18N.pluralRules = null;
+    }
+  }
+
+  /// Fills every element marked with `data-i18n` (text) or
+  /// `data-i18n-title` / `-aria-label` / `-placeholder` (attributes).
+  function applyTranslations(root) {
+    Array.prototype.forEach.call(root.querySelectorAll('[data-i18n]'), function (element) {
+      element.textContent = t(element.getAttribute('data-i18n'));
+    });
+    Array.prototype.forEach.call(root.querySelectorAll('[data-i18n-title]'), function (element) {
+      element.title = t(element.getAttribute('data-i18n-title'));
+    });
+    Array.prototype.forEach.call(root.querySelectorAll('[data-i18n-aria-label]'), function (element) {
+      element.setAttribute('aria-label', t(element.getAttribute('data-i18n-aria-label')));
+    });
+    Array.prototype.forEach.call(root.querySelectorAll('[data-i18n-placeholder]'), function (element) {
+      element.placeholder = t(element.getAttribute('data-i18n-placeholder'));
+    });
+  }
+
+  function markCurrentLanguage() {
+    Array.prototype.forEach.call(els.langMenu.querySelectorAll('a[hreflang]'), function (link) {
+      link.setAttribute('aria-current', link.getAttribute('hreflang') === I18N.lang ? 'true' : 'false');
+    });
+  }
+
+  function phaseText(phase) {
+    var text = I18N.messages['tasks.phase.' + phase];
+    return typeof text === 'string' ? text : phase;
+  }
+
+  // Signed-in user and session lifecycle -------------------------------------
+
+  async function loadSession() {
+    try {
+      var data = await api('/api/session');
+      store.session = data;
+      renderSession();
+    } catch (error) {
+      // The status poll retries while the session is unknown and reports
+      // connection problems.
+    }
+  }
+
+  function renderSession() {
+    var session = store.session;
+    if (!session) {
+      return;
+    }
+    var name = String(session.display_name || session.subject || '').trim();
+    els.userName.textContent = name || t('nav.signedIn');
+    // codePointAt keeps a leading emoji or other astral character intact.
+    els.userAvatar.textContent = name ? String.fromCodePoint(name.codePointAt(0) || 63) : '?';
+    els.userRole.textContent = session.role_label || t('role.' + (session.role || 'viewer'));
+    els.userChip.title = name && session.subject && name !== session.subject
+      ? name + ' · ' + session.subject
+      : (name || t('nav.account.title'));
+    if (typeof session.idle_expires_at === 'number') {
+      store.idleDeadline = session.idle_expires_at;
+    } else {
+      store.idleDeadline = 0;
+    }
+    applyRoleVisibility();
+    renderTasks();
+  }
+
+  function canWrite() {
+    return Boolean(store.session && store.session.can_write);
+  }
+
+  function canConfigure() {
+    return Boolean(store.session && store.session.can_configure);
+  }
+
+  /// Controls the current role may not use are hidden rather than disabled,
+  /// so nobody is offered a button that can only fail.
+  function applyRoleVisibility() {
+    Array.prototype.forEach.call(document.querySelectorAll('[data-requires]'), function (element) {
+      var requirement = element.getAttribute('data-requires');
+      element.hidden = requirement === 'write' ? !canWrite() : !canConfigure();
+    });
+  }
+
+  function bindActivityTracking() {
+    ACTIVITY_EVENTS.forEach(function (name) {
+      window.addEventListener(name, noteActivity, { passive: true });
+    });
+  }
+
+  // Real interaction is reported to the server (throttled) so the idle
+  // timeout tracks the user rather than the automatic polling.
+  function noteActivity() {
+    if (store.sessionEnded || document.hidden || !store.session) {
+      return;
+    }
+    var now = Date.now();
+    if (now - store.lastActivityPing < ACTIVITY_PING_INTERVAL_MS) {
+      return;
+    }
+    store.lastActivityPing = now;
+    pingSession();
+  }
+
+  async function pingSession() {
+    try {
+      store.session = await api('/api/session', { method: 'POST' });
+      renderSession();
+      if (store.idleDeadline) {
+        window.setTimeout(tickIdle, 0);
+      }
+    } catch (error) {
+      // Transient failures are surfaced by the status poll.
+    }
+  }
+
+  /// Warns shortly before the idle timeout ends; the server stays the only
+  /// authority on when a session actually expires.
+  function tickIdle() {
+    if (!store.idleDeadline || store.sessionEnded || els.idleDialog.open) {
+      return;
+    }
+    var remaining = store.idleDeadline - serverNow();
+    if (remaining <= 0) {
+      return;
+    }
+    if (remaining <= IDLE_WARNING_MS) {
+      els.idleMessage.textContent = t('idle.message', { seconds: Math.max(1, Math.ceil(remaining / 1000)) });
+      els.idleDialog.showModal();
+    }
+  }
+
+  async function staySignedIn() {
+    store.lastActivityPing = 0;
+    if (els.idleDialog.open) {
+      els.idleDialog.close();
+    }
+    await pingSession();
+  }
+
+  function endSession(code) {
+    if (store.sessionEnded) {
+      return;
+    }
+    stopDashboard();
+    if (code === 'session_idle') {
+      // The server decides whether the CasDoor session ends as well.
+      signOut('idle');
+    } else {
+      window.location.replace('/');
+    }
+  }
+
+  function signOut(reason) {
+    // Stop polling first: an in-flight poll would otherwise see the session
+    // disappear mid-navigation and redirect elsewhere.
+    stopDashboard();
+    els.logoutReason.value = reason || '';
+    els.logoutCsrf.value = cookieValue('mcsm_csrf');
+    els.logoutForm.submit();
+  }
+
+  function stopDashboard() {
+    if (store.sessionEnded) {
+      return;
+    }
+    store.sessionEnded = true;
+    window.clearTimeout(store.refreshTimer);
+    window.clearInterval(store.statusTimer);
+    if (store.source) {
+      store.source.close();
+      store.source = null;
+    }
   }
 
   function esc(value) {
@@ -282,17 +605,36 @@
     return '<svg class="icon ' + (extraClass || '') + '" aria-hidden="true"><use href="#i-' + name + '"></use></svg>';
   }
 
+  /// Server time on this device's clock; the two often differ by minutes.
+  function serverNow() {
+    return Date.now() + store.clockOffset;
+  }
+
   async function api(path, options) {
     var opts = options || {};
+    var controller = new AbortController();
+    var timer = window.setTimeout(function () { controller.abort(); }, FETCH_TIMEOUT_MS);
     var headers = Object.assign({ 'Accept': 'application/json' }, opts.headers || {});
     var csrf = cookieValue('mcsm_csrf');
     if (csrf) {
       headers['X-CSRF-Token'] = csrf;
     }
+    if (opts.background) {
+      headers['X-MCSM-Background'] = '1';
+    }
     if (opts.body) {
       headers['Content-Type'] = 'application/json';
     }
-    var response = await fetch(path, Object.assign({}, opts, { headers: headers }));
+    var response;
+    try {
+      response = await fetch(path, Object.assign({}, opts, { headers: headers, signal: controller.signal }));
+    } catch (error) {
+      window.clearTimeout(timer);
+      var failure = new Error(controller.signal.aborted ? t('api.timeout') : t('api.network'));
+      failure.code = controller.signal.aborted ? 'timeout' : 'network';
+      throw failure;
+    }
+    window.clearTimeout(timer);
     var text = await response.text();
     var data = null;
     if (text) {
@@ -302,9 +644,17 @@
         data = { error: text.slice(0, 300) };
       }
     }
+    if (response.status === 401 && data && (data.code === 'session_idle' || data.code === 'sso_required')) {
+      endSession(data.code);
+      // The page is navigating away; leave the caller pending instead of
+      // surfacing an error for a request whose result no longer matters.
+      return new Promise(function () {});
+    }
     if (!response.ok) {
-      var message = data && data.error ? data.error : '请求失败 (HTTP ' + response.status + ')';
-      throw new Error(message);
+      var failure = new Error(data && data.error ? data.error : t('api.requestFailed', { status: response.status }));
+      failure.status = response.status;
+      failure.code = data && data.code ? data.code : null;
+      throw failure;
     }
     return data;
   }
@@ -328,13 +678,21 @@
     }, delay);
   }
 
-  async function refreshStatus() {
-    if (store.statusLoading) {
+  async function refreshStatus(options) {
+    if (store.statusLoading || store.sessionEnded) {
       return;
     }
     store.statusLoading = true;
     try {
-      var data = await api('/api/status');
+      var data = await api('/api/status', { background: Boolean(options && options.background) });
+      if (!store.session) {
+        // The session request at start-up may have failed; retry here so
+        // activity is reported and the role is known.
+        await loadSession();
+      }
+      if (data.system && typeof data.system.now === 'number') {
+        store.clockOffset = data.system.now - Date.now();
+      }
       store.system = data.system;
       store.tasks = data.tasks || [];
       store.restarts = data.scheduled_restarts || [];
@@ -351,6 +709,7 @@
       }
       updateTopButton();
       updateBatchButton();
+      tickIdle();
       if (store.pending.size > 0 || store.pendingCheckAll || store.pendingBatch) {
         scheduleRefresh(1200);
       }
@@ -362,16 +721,24 @@
   }
 
   function handleStatusError(error) {
-    if (!store.tasks.length) {
-      renderFatalError(error.message);
+    if (error && error.code === 'sso_not_configured') {
+      // The server refuses everything until single sign-on is set up; no
+      // amount of retrying helps, so stop polling and say so.
+      stopDashboard();
+      renderFatalError(t('overview.ssoPending'), '', false);
+      return;
+    }
+    if (!store.system) {
+      renderFatalError(t('overview.backendDown'), error.message, true);
     }
     els.systemChip.classList.remove('is-busy');
     els.systemChip.classList.add('is-warning');
-    els.systemChipLabel.textContent = '连接中断';
-    els.overviewSub.textContent = '无法连接后台 API：' + error.message;
+    els.systemChipLabel.textContent = t('overview.chip.disconnected');
+    els.systemChip.title = t('overview.apiUnreachable', { error: error.message });
+    els.overviewSub.textContent = t('overview.apiUnreachable', { error: error.message });
     if (!store.statusErrorNotified) {
       store.statusErrorNotified = true;
-      showSnackbar('无法获取系统状态：' + error.message, '重试', function () { refreshStatus(); });
+      showSnackbar(t('overview.statusFailed', { error: error.message }), t('overview.retryConnection'), function () { refreshStatus(); });
     }
   }
 
@@ -389,13 +756,13 @@
         pending.seenBusy = true;
         return;
       }
-      var elapsed = Date.now() - pending.started;
+      var elapsed = serverNow() - pending.started;
       if (pending.seenBusy || elapsed > 1500) {
         store.pending.delete(id);
         if (task.phase === 'error') {
-          showSnackbar('「' + task.name + '」执行失败：' + (task.last_error || '未知错误'), '查看日志', openLogs);
+          showSnackbar(t('tasks.snackbar.failed', { name: task.name, error: task.last_error || t('common.unknownError') }), t('common.viewLogs'), openLogs);
         } else {
-          showSnackbar('「' + task.name + '」' + phaseLabel(task), '查看日志', openLogs);
+          showSnackbar(t('tasks.snackbar.phase', { name: task.name, phase: phaseLabel(task) }), t('common.viewLogs'), openLogs);
         }
       }
     });
@@ -403,21 +770,20 @@
     if (store.pendingCheckAll) {
       if (store.system.checking_all) {
         store.checkAllSeenBusy = true;
-      } else if (store.checkAllSeenBusy || Date.now() - store.checkAllStarted > 1500) {
+      } else if (store.checkAllSeenBusy || serverNow() - store.checkAllStarted > 1500) {
         store.pendingCheckAll = false;
         store.checkAllSeenBusy = false;
-        var updateCount = store.system.update_count || 0;
-        showSnackbar('全局检查完成，发现 ' + updateCount + ' 个可更新任务', '查看日志', openLogs);
+        showSnackbar(tn('tasks.snackbar.checkAllDone', store.system.update_count || 0), t('common.viewLogs'), openLogs);
       }
     }
 
     if (store.pendingBatch) {
       if (store.system.batch_active) {
         store.batchSeenActive = true;
-      } else if (store.batchSeenActive || Date.now() - store.batchStarted > 2000) {
+      } else if (store.batchSeenActive || serverNow() - store.batchStarted > 2000) {
         store.pendingBatch = false;
         store.batchSeenActive = false;
-        showSnackbar('批量部署结束，可在「批量部署」中查看统一重启计划', '打开计划', openBatchDialog);
+        showSnackbar(t('batch.snackbar.finished'), t('batch.snackbar.openPlan'), openBatchDialog);
       }
     }
   }
@@ -437,39 +803,37 @@
     });
 
     if (system.batch_active) {
-      els.systemChip.classList.remove('is-warning');
-      els.systemChip.classList.add('is-busy');
-      els.systemChipLabel.textContent = '批量部署中';
+      setSystemChip('is-busy', 'overview.chip.batch');
     } else if (system.checking_all) {
-      els.systemChip.classList.remove('is-warning');
-      els.systemChip.classList.add('is-busy');
-      els.systemChipLabel.textContent = '全局检查中';
+      setSystemChip('is-busy', 'overview.chip.checking');
     } else if (!system.mcsm_configured) {
-      els.systemChip.classList.remove('is-busy');
-      els.systemChip.classList.add('is-warning');
-      els.systemChipLabel.textContent = 'MCSM 待配置';
+      setSystemChip('is-warning', 'overview.chip.mcsm');
     } else {
-      els.systemChip.classList.remove('is-warning', 'is-busy');
-      els.systemChipLabel.textContent = '服务运行中';
+      setSystemChip('', 'overview.chip.running');
+    }
+    if (canConfigure()) {
+      els.systemChip.title = t('nav.system.title');
+    } else {
+      els.systemChip.title = t('nav.system.title');
     }
 
-    els.metricUpdates.textContent = String(system.update_count || 0) + ' / ' + String(system.enabled_count || 0);
-    els.metricBusy.textContent = String(system.busy_count || 0);
-    els.metricQuota.textContent = quota === null ? '—' : quota.toLocaleString('en-US');
-    els.metricQuotaLabel.textContent = system.github_authenticated ? 'GitHub 剩余 · Token' : 'GitHub 剩余额度';
+    els.metricUpdates.textContent = formatNumber(system.update_count || 0) + ' / ' + formatNumber(system.enabled_count || 0);
+    els.metricBusy.textContent = formatNumber(system.busy_count || 0);
+    els.metricQuota.textContent = quota === null ? '—' : formatNumber(quota);
+    els.metricQuotaLabel.textContent = system.github_authenticated ? t('overview.metric.quotaToken') : t('overview.metric.quota');
 
     var bits = [];
-    bits.push('已启用 ' + String(system.enabled_count || 0) + ' 个更新通道');
-    bits.push(system.mcsm_configured ? 'MCSM 已配置' : '等待配置 MCSM');
-    bits.push('运行 ' + formatUptime(system.uptime_secs));
+    bits.push(tn('overview.summary.enabled', system.enabled_count || 0));
+    bits.push(system.mcsm_configured ? t('overview.summary.mcsmReady') : t('overview.summary.mcsmPending'));
+    bits.push(t('overview.summary.uptime', { uptime: formatUptime(system.uptime_secs) }));
     if (system.last_check_at) {
-      bits.push('上次检查 ' + formatRelative(system.last_check_at));
+      bits.push(t('overview.summary.lastCheck', { time: formatRelative(system.last_check_at) }));
     }
     if (system.scheduled_restart_count) {
-      bits.push(system.scheduled_restart_count + ' 个统一重启待执行');
+      bits.push(tn('overview.summary.restarts', system.scheduled_restart_count));
     }
     els.overviewSub.textContent = bits.join(' · ');
-    els.taskCountBadge.textContent = String((store.tasks || []).length);
+    els.taskCountBadge.textContent = formatNumber((store.tasks || []).length);
     var dense = (store.tasks || []).length > 3;
     if (els.appShell.classList.contains('is-dense') !== dense) {
       els.appShell.classList.toggle('is-dense', dense);
@@ -478,50 +842,79 @@
     tickClocks();
   }
 
+  function setSystemChip(tone, key) {
+    els.systemChip.classList.remove('is-warning', 'is-busy');
+    if (tone) {
+      els.systemChip.classList.add(tone);
+    }
+    els.systemChipLabel.textContent = t(key);
+    els.systemChip.setAttribute('aria-label', t(key));
+    els.systemChip.title = canConfigure() ? t(key) + ' · ' + t('nav.system.title') : t(key);
+  }
+
   function tickClocks() {
     if (!store.system) {
       return;
     }
     if (store.system.checking_all) {
-      els.metricNext.textContent = '检查中';
+      els.metricNext.textContent = t('overview.checking');
       return;
     }
     var next = store.system.next_check_at;
     if (!next) {
-      els.metricNext.textContent = '等待调度';
+      els.metricNext.textContent = t('overview.waiting');
       return;
     }
-    var remaining = Math.max(0, Math.ceil((next - Date.now()) / 1000));
+    var remaining = Math.max(0, Math.ceil((next - serverNow()) / 1000));
     els.metricNext.textContent = formatCountdown(remaining);
   }
 
   function renderTasks() {
     var tasks = filterTasks();
-    var signature = [store.filter, JSON.stringify(store.tasks), Array.from(store.pending.keys()).join(',')].join('|');
+    var signature = [store.filter, JSON.stringify(store.tasks), Array.from(store.pending.keys()).join(','), Array.from(store.inFlight).join(','), canWrite() ? 'w' : '', canConfigure() ? 'c' : ''].join('|');
     if (els.taskGrid.getAttribute('data-signature') === signature) {
       return;
+    }
+    // Keep keyboard focus on the same control when the grid is re-rendered.
+    var active = document.activeElement;
+    var focusSelector = '';
+    if (active && els.taskGrid.contains(active) && active.hasAttribute('data-action')) {
+      focusSelector = '[data-action="' + active.getAttribute('data-action') + '"]' + (active.hasAttribute('data-id') ? '[data-id="' + active.getAttribute('data-id') + '"]' : '');
     }
     els.taskGrid.setAttribute('data-signature', signature);
     els.taskGrid.setAttribute('aria-busy', 'false');
 
+    var banner = '';
+    if (store.tasks.length && !canWrite()) {
+      banner = '<div class="empty-state is-banner" style="grid-column:1/-1;padding:18px 20px">'
+        + '<h3 class="empty-title" style="font-size:16px">' + esc(t('tasks.readonly.title')) + '</h3>'
+        + '<p class="empty-copy" style="margin:0">' + esc(t('tasks.readonly.copy')) + '</p>'
+        + '</div>';
+    }
     if (!store.tasks.length) {
-      els.taskGrid.innerHTML = emptyStateHtml('empty', '还没有更新通道', '创建一个任务，把 GitHub、Modrinth、CurseForge 或 Spigot 资产自动送到 MCSManager 实例。', '新增第一个任务', 'add');
+      els.taskGrid.innerHTML = emptyStateHtml('empty', t('tasks.empty.title'), t('tasks.empty.copy'), canConfigure() ? t('tasks.empty.action') : '', canConfigure() ? 'add' : '');
       return;
     }
     if (!tasks.length) {
-      els.taskGrid.innerHTML = emptyStateHtml('filter', '没有符合条件的任务', '当前筛选条件下暂无任务，试试切换筛选器。', '显示全部', 'reset-filter');
+      els.taskGrid.innerHTML = emptyStateHtml('filter', t('tasks.filterEmpty.title'), t('tasks.filterEmpty.copy'), t('tasks.filterEmpty.action'), 'reset-filter');
       return;
     }
-
-    els.taskGrid.innerHTML = tasks.map(function (task) {
+    els.taskGrid.innerHTML = banner + tasks.map(function (task) {
       return taskCardHtml(task);
     }).join('');
+    if (focusSelector) {
+      var restored = els.taskGrid.querySelector(focusSelector);
+      if (restored && !restored.disabled) {
+        restored.focus({ preventScroll: true });
+      }
+    }
   }
 
   function filterTasks() {
     return store.tasks.filter(function (task) {
       if (store.filter === 'updates') {
-        return Boolean(task.update_available);
+        // Same population as the "channels with updates" metric.
+        return Boolean(task.update_available) && task.enabled !== false;
       }
       if (store.filter === 'busy') {
         return isTaskBusy(task);
@@ -534,26 +927,21 @@
   }
 
   function taskCardHtml(task) {
-    var category = task.category || 'other';
-    if (!CATEGORY_LABEL[category]) {
-      category = 'other';
-    }
-    var categoryLabel = task.category_label || CATEGORY_LABEL[category];
+    var category = ['core', 'plugin', 'mod', 'other'].indexOf(task.category) >= 0 ? task.category : 'other';
     var busy = isTaskBusy(task);
-    var phase = task.phase || 'idle';
+    var phase = PHASE_TONES[task.phase] ? task.phase : 'idle';
     var meta = statusMeta(task, busy);
     var iconName = category === 'core' ? 'server' : (category === 'plugin' ? 'plug' : (category === 'mod' ? 'layers' : 'box'));
-    var currentVersion = task.current_version ? esc(task.current_version) : '未部署';
+    var currentVersion = task.current_version ? esc(task.current_version) : esc(t('tasks.notDeployed'));
     var latestVersion = task.latest_version ? esc(task.latest_version) : '—';
     var currentIsEmpty = !task.current_version;
     var latestIsEmpty = !task.latest_version;
-    var assetName = task.latest_asset ? esc(task.latest_asset) : '等待首次来源检查';
-    var assetLabel = busy && task.current_detail ? esc(task.current_detail) : assetName;
+    var assetName = task.latest_asset ? esc(task.latest_asset) : esc(t('tasks.waitingFirstCheck'));
     var footnote = task.current_version && task.last_updated_at
-      ? '部署于 ' + formatRelative(task.last_updated_at)
-      : (task.last_checked_at ? '检查于 ' + formatRelative(task.last_checked_at) : '尚未检查');
+      ? t('tasks.deployedAt', { time: formatRelative(task.last_updated_at) })
+      : (task.last_checked_at ? t('tasks.checkedAt', { time: formatRelative(task.last_checked_at) }) : t('tasks.neverChecked'));
     if (task.restart_deferred && phase === 'success') {
-      footnote = '待统一重启 · ' + footnote;
+      footnote = t('tasks.restartDeferredPrefix', { text: footnote });
     }
     var provider = task.source_type || 'github';
     var providerLabel = platformLabel(provider);
@@ -561,15 +949,27 @@
     var sourceHref = providerSourceUrl(provider, sourceValue);
     var sourceIconName = provider === 'github' ? 'github' : (provider === 'spigot' ? 'plug' : 'package');
     var actionDisabled = busy || !task.enabled ? ' disabled' : '';
+    var actionTitle = !task.enabled ? ' title="' + esc(t('tasks.channelDisabled')) + '"' : '';
     var progress = progressHtml(task);
     var error = '';
     if (phase === 'error' && task.last_error) {
       error = '<div class="card-error" title="' + esc(task.last_error) + '">' + icon('alert') + '<span>' + esc(task.last_error) + '</span></div>';
+    } else if (task.last_error) {
+      // A deployment that succeeded with a warning (e.g. clean-up failed).
+      error = '<div class="card-error is-warning" title="' + esc(task.last_error) + '">' + icon('alert') + '<span>' + esc(task.last_error) + '</span></div>';
     }
     var spinner = busy ? '<span class="spinner spinner-sm"></span>' : icon('download', 'icon-sm');
     var statusDot = ACTIVE_PHASES[phase] || busy
       ? '<span class="spinner spinner-xs"></span>'
       : '<span class="status-dot" aria-hidden="true"></span>';
+    var actions = '<button type="button" class="icon-btn" data-action="process" data-id="' + esc(task.id) + '" title="' + esc(t('tasks.viewProcess')) + '" aria-label="' + esc(t('tasks.viewProcess')) + '">' + icon('activity', 'icon-sm') + '</button>';
+    if (canWrite()) {
+      actions += '<button type="button" class="icon-btn" data-action="check" data-id="' + esc(task.id) + '" title="' + esc(t('tasks.checkNow')) + '" aria-label="' + esc(t('tasks.checkNow')) + '"' + actionDisabled + actionTitle + '>' + icon('refresh', 'icon-sm') + '</button>'
+        + '<button type="button" class="btn btn-primary" data-action="update" data-id="' + esc(task.id) + '"' + actionDisabled + actionTitle + '>' + spinner + '<span>' + esc(busy && !ACTIVE_PHASES[phase] ? t('tasks.status.working') : t('tasks.updateNow')) + '</span></button>';
+    }
+    if (canConfigure()) {
+      actions += '<button type="button" class="btn btn-ghost" data-action="edit" data-id="' + esc(task.id) + '">' + esc(t('common.edit')) + '</button>';
+    }
 
     return '<article class="task-card" data-id="' + esc(task.id) + '" data-phase="' + esc(phase) + '" data-disabled="' + (task.enabled ? 'false' : 'true') + '">'
       + '<div class="task-top">'
@@ -577,42 +977,39 @@
       +   '<div class="task-title-block">'
       +     '<div class="task-title-row"><h3 class="task-name" title="' + esc(task.name) + '">' + esc(task.name) + '</h3></div>'
       +     '<div class="task-sub-row">'
-      +       '<a class="repo-link" href="' + esc(sourceHref) + '" target="_blank" rel="noopener noreferrer" title="打开 ' + esc(providerLabel) + ' 来源">'
+      +       '<a class="repo-link" href="' + esc(sourceHref) + '" target="_blank" rel="noopener noreferrer" title="' + esc(t('tasks.openSource', { provider: providerLabel })) + '">'
       +       icon(sourceIconName, 'icon-sm') + '<span class="truncate">' + esc(sourceValue) + '</span>' + icon('external', 'icon-sm') + '</a>'
-      +       '<span class="type-chip">' + esc(categoryLabel) + '</span>'
+      +       '<span class="type-chip">' + esc(t('tasks.category.' + category)) + '</span>'
       +       '<span class="type-chip">' + esc(providerLabel) + '</span></div>'
       +   '</div>'
       +   '<span class="status-chip tone-' + esc(meta.tone) + '">' + statusDot + '<span>' + esc(meta.label) + '</span></span>'
       + '</div>'
       + '<div class="task-meta">'
-      +   '<span title="实例 UUID">' + icon('server', 'icon-sm') + '<span class="truncate">' + esc(shortId(task.mcsm_instance_uuid)) + '</span></span>'
+      +   '<span title="' + esc(t('tasks.instanceUuid')) + '">' + icon('server', 'icon-sm') + '<span class="truncate">' + esc(shortId(task.mcsm_instance_uuid)) + '</span></span>'
       +   '<span title="' + esc(task.mcsm_target_path) + '">' + icon('folder', 'icon-sm') + '<span class="truncate">' + esc(task.mcsm_target_path) + '</span></span>'
       + '</div>'
       + '<div class="version-panel">'
-      +   '<div class="version-cell"><span class="version-label">当前版本</span><span class="version-value ' + (currentIsEmpty ? 'is-empty' : '') + '" title="' + currentVersion + '">' + currentVersion + '</span></div>'
+      +   '<div class="version-cell"><span class="version-label">' + esc(t('tasks.currentVersion')) + '</span><span class="version-value ' + (currentIsEmpty ? 'is-empty' : '') + '" title="' + currentVersion + '">' + currentVersion + '</span></div>'
       +   '<div class="version-arrow" aria-hidden="true">' + icon('arrow-right', 'icon-sm') + '</div>'
-      +   '<div class="version-cell"><span class="version-label">最新版本</span><span class="version-value ' + (latestIsEmpty ? 'is-empty' : 'is-latest') + '" title="' + latestVersion + '">' + latestVersion + '</span></div>'
+      +   '<div class="version-cell"><span class="version-label">' + esc(t('tasks.latestVersion')) + '</span><span class="version-value ' + (latestIsEmpty ? 'is-empty' : 'is-latest') + '" title="' + latestVersion + '">' + latestVersion + '</span></div>'
       + '</div>'
       + pipelineHtml(task)
-      + '<div class="asset-row" title="' + esc(task.current_detail || task.latest_asset || '') + '">' + icon(busy ? 'activity' : 'package', 'icon-sm') + '<code>' + assetLabel + '</code></div>'
+      + '<div class="asset-row" title="' + esc(task.latest_asset || '') + '">' + icon(busy ? 'activity' : 'package', 'icon-sm') + '<code>' + assetName + '</code></div>'
       + progress
       + error
       + '<div class="card-footer">'
-      +   '<span class="card-footnote">' + (task.enabled ? footnote : '通道已停用') + '</span>'
-      +   '<div class="card-actions">'
-      +     '<button type="button" class="icon-btn" data-action="process" data-id="' + esc(task.id) + '" title="查看部署过程" aria-label="查看部署过程">' + icon('activity', 'icon-sm') + '</button>'
-      +     '<button type="button" class="icon-btn" data-action="check" data-id="' + esc(task.id) + '" title="立即检查" aria-label="立即检查"' + actionDisabled + '>' + icon('refresh', 'icon-sm') + '</button>'
-      +     '<button type="button" class="btn btn-primary" data-action="update" data-id="' + esc(task.id) + '"' + actionDisabled + '>' + spinner + '<span>' + (busy && !ACTIVE_PHASES[phase] ? '处理中' : '立即更新') + '</span></button>'
-      +     '<button type="button" class="btn btn-ghost" data-action="edit" data-id="' + esc(task.id) + '">编辑</button>'
-      +   '</div>'
+      +   '<span class="card-footnote">' + esc(task.enabled ? footnote : t('tasks.channelDisabled')) + '</span>'
+      +   '<div class="card-actions">' + actions + '</div>'
       + '</div>'
       + '</article>';
   }
 
   function pipelineHtml(task) {
-    var labels = task.restart ? ['检查', '下载', '上传', '重启'] : ['检查', '下载', '上传', '完成'];
+    var labels = task.restart
+      ? [t('tasks.pipeline.check'), t('tasks.pipeline.download'), t('tasks.pipeline.upload'), t('tasks.pipeline.restart')]
+      : [t('tasks.pipeline.check'), t('tasks.pipeline.download'), t('tasks.pipeline.upload'), t('tasks.pipeline.done')];
     var progress = pipelineProgress(task);
-    var html = '<div class="pipeline" aria-label="部署管线">';
+    var html = '<div class="pipeline" aria-label="' + esc(t('tasks.pipeline.aria')) + '">';
     for (var index = 0; index < labels.length; index += 1) {
       var classes = 'pipeline-step';
       if (index < progress.done) {
@@ -621,7 +1018,7 @@
       if (index === progress.active) {
         classes += ' is-active';
       }
-      html += '<div class="' + classes + '"><span class="step-dot" aria-hidden="true"></span><span class="step-label">' + labels[index] + '</span></div>';
+      html += '<div class="' + classes + '"><span class="step-dot" aria-hidden="true"></span><span class="step-label">' + esc(labels[index]) + '</span></div>';
     }
     return html + '</div>';
   }
@@ -649,79 +1046,80 @@
     return { done: 0, active: -1 };
   }
 
+  function percentText(value) {
+    var percent = Math.max(0, Math.min(100, Number(value) || 0));
+    return Math.round(percent) + '%';
+  }
+
   function progressHtml(task) {
     var phase = task.phase;
     var progress = task.progress;
+    var bar = function (value, indeterminate) {
+      var percent = Math.max(0, Math.min(100, Number(value) || 0));
+      return '<div class="linear-progress' + (indeterminate ? ' is-indeterminate' : '') + '"><span style="width:' + percent + '%"></span></div>';
+    };
     if (phase === 'cleaning') {
-      return '<div class="card-progress"><div class="progress-meta"><span>清理目标目录中的旧版文件</span><span>清理中</span></div><div class="linear-progress is-indeterminate"><span></span></div></div>';
+      return '<div class="card-progress"><div class="progress-meta"><span>' + esc(t('tasks.progress.cleaning')) + '</span><span>' + esc(t('tasks.progress.cleaningShort')) + '</span></div><div class="linear-progress is-indeterminate"><span></span></div></div>';
     }
-    if (phase === 'downloading') {
+    if (phase === 'downloading' || phase === 'url_downloading') {
       var percent = progress && typeof progress.percent === 'number' ? progress.percent : 0;
-      var total = progress && progress.total ? formatBytes(progress.total) : '未知大小';
+      var total = progress && progress.total ? formatBytes(progress.total) : t('tasks.progress.unknownSize');
       var downloaded = progress ? formatBytes(progress.downloaded) : '0 B';
       var indeterminate = !progress || !progress.total;
+      var label = phase === 'downloading'
+        ? t('tasks.progress.downloading', { downloaded: downloaded, total: total })
+        : t('tasks.progress.urlDownloading', { downloaded: downloaded, total: total });
       return '<div class="card-progress">'
-        + '<div class="progress-meta"><span>下载资产 · ' + esc(downloaded) + ' / ' + esc(total) + '</span><span>' + (indeterminate ? '进行中' : Math.round(percent) + '%') + '</span></div>'
-        + '<div class="linear-progress' + (indeterminate ? ' is-indeterminate' : '') + '"><span style="width:' + Math.max(0, Math.min(100, percent)) + '%"></span></div>'
-        + '</div>';
-    }
-    if (phase === 'url_downloading') {
-      var urlPercent = progress && typeof progress.percent === 'number' ? progress.percent : 0;
-      var urlTotal = progress && progress.total ? formatBytes(progress.total) : '未知大小';
-      var urlDownloaded = progress ? formatBytes(progress.downloaded) : '0 B';
-      var urlIndeterminate = !progress || !progress.total;
-      return '<div class="card-progress">'
-        + '<div class="progress-meta"><span>Daemon 正在从来源下载 · ' + esc(urlDownloaded) + ' / ' + esc(urlTotal) + '</span><span>' + (urlIndeterminate ? '进行中' : Math.round(urlPercent) + '%') + '</span></div>'
-        + '<div class="linear-progress' + (urlIndeterminate ? ' is-indeterminate' : '') + '"><span style="width:' + Math.max(0, Math.min(100, urlPercent)) + '%"></span></div>'
+        + '<div class="progress-meta"><span>' + esc(label) + '</span><span>' + esc(indeterminate ? t('tasks.progress.inProgress') : percentText(percent)) + '</span></div>'
+        + bar(percent, indeterminate)
         + '</div>';
     }
     if (phase === 'uploading') {
-      return '<div class="card-progress"><div class="progress-meta"><span>正在直传 MCSM Daemon</span><span>上传中</span></div><div class="linear-progress is-indeterminate"><span></span></div></div>';
+      return '<div class="card-progress"><div class="progress-meta"><span>' + esc(t('tasks.progress.uploading')) + '</span><span>' + esc(t('tasks.phase.uploading')) + '</span></div><div class="linear-progress is-indeterminate"><span></span></div></div>';
     }
     if (phase === 'restarting') {
-      return '<div class="card-progress"><div class="progress-meta"><span>文件已就位，正在重启实例</span><span>重启中</span></div><div class="linear-progress is-indeterminate"><span></span></div></div>';
+      return '<div class="card-progress"><div class="progress-meta"><span>' + esc(t('tasks.progress.uploaded')) + '</span><span>' + esc(t('tasks.phase.restarting')) + '</span></div><div class="linear-progress is-indeterminate"><span></span></div></div>';
     }
     if (phase === 'verifying') {
-      return '<div class="card-progress"><div class="progress-meta"><span>校验 SHA-256 完整性</span><span>校验中</span></div><div class="linear-progress is-indeterminate"><span></span></div></div>';
+      return '<div class="card-progress"><div class="progress-meta"><span>' + esc(t('tasks.progress.verifying')) + '</span><span>' + esc(t('tasks.phase.verifying')) + '</span></div><div class="linear-progress is-indeterminate"><span></span></div></div>';
     }
     return '';
   }
 
   function statusMeta(task, busy) {
     if (!task.enabled) {
-      return { label: '已停用', tone: 'disabled' };
+      return { label: t('tasks.phase.disabled'), tone: 'disabled' };
     }
     if (task.restart_deferred && task.phase === 'success') {
-      return { label: '待统一重启', tone: 'update' };
+      return { label: t('tasks.status.restartPending'), tone: 'update' };
     }
     if (busy && task.retry_count > 0) {
-      return { label: '重试中', tone: 'update' };
+      return { label: t('tasks.status.retrying'), tone: 'update' };
     }
     if (busy && !ACTIVE_PHASES[task.phase]) {
-      return { label: '处理中', tone: 'busy' };
+      return { label: t('tasks.status.working'), tone: 'busy' };
     }
-    return PHASE_META[task.phase] || PHASE_META.idle;
+    return { label: phaseText(task.phase || 'idle'), tone: PHASE_TONES[task.phase] || 'neutral' };
   }
 
   function phaseLabel(task) {
     if (task.phase === 'error') {
-      return '执行失败';
+      return t('tasks.phaseLabel.error');
     }
     if (task.phase === 'success') {
-      return '部署完成';
+      return t('tasks.phaseLabel.success');
     }
     if (task.phase === 'up_to_date') {
-      return '检查完成，已是最新版本';
+      return t('tasks.phaseLabel.up_to_date');
     }
     if (task.phase === 'update_available') {
-      return '检查完成，发现新版本';
+      return t('tasks.phaseLabel.update_available');
     }
-    var meta = PHASE_META[task.phase];
-    return meta ? meta.label : '操作完成';
+    return PHASE_TONES[task.phase] ? phaseText(task.phase) : t('tasks.phaseLabel.done');
   }
 
   function isTaskBusy(task) {
-    return Boolean(ACTIVE_PHASES[task.phase]) || store.pending.has(task.id);
+    return Boolean(ACTIVE_PHASES[task.phase]) || store.pending.has(task.id) || store.inFlight.has(task.id);
   }
 
   function findTask(id) {
@@ -735,8 +1133,8 @@
 
   function emptyStateHtml(kind, title, copy, actionLabel, action) {
     var iconName = kind === 'filter' ? 'package' : 'rocket';
-    var button = action
-      ? '<button type="button" class="btn btn-secondary" data-action="' + action + '">' + (action === 'add' ? icon('plus', 'icon-sm') : '') + actionLabel + '</button>'
+    var button = action && actionLabel
+      ? '<button type="button" class="btn btn-secondary" data-action="' + esc(action) + '">' + (action === 'add' ? icon('plus', 'icon-sm') : '') + esc(actionLabel) + '</button>'
       : '';
     return '<div class="empty-state">'
       + '<div class="empty-icon" aria-hidden="true">' + icon(iconName) + '</div>'
@@ -746,14 +1144,14 @@
       + '</div>';
   }
 
-  function renderFatalError(message) {
+  function renderFatalError(title, message, retry) {
     els.taskGrid.setAttribute('data-signature', '');
     els.taskGrid.setAttribute('aria-busy', 'false');
     els.taskGrid.innerHTML = '<div class="empty-state">'
       + '<div class="empty-icon is-error">' + icon('alert') + '</div>'
-      + '<h3 class="empty-title">后台服务不可达</h3>'
-      + '<p class="empty-copy">' + esc(message) + '</p>'
-      + '<button type="button" class="btn btn-secondary" data-action="retry">重试连接</button>'
+      + '<h3 class="empty-title">' + esc(title) + '</h3>'
+      + (message ? '<p class="empty-copy">' + esc(message) + '</p>' : '')
+      + (retry ? '<button type="button" class="btn btn-secondary" data-action="retry">' + esc(t('overview.retryConnection')) + '</button>' : '')
       + '</div>';
   }
 
@@ -793,7 +1191,6 @@
     }
   }
 
-
   function openProcessDialog(id) {
     var task = findTask(id);
     if (!task) {
@@ -801,7 +1198,9 @@
     }
     store.processTaskId = id;
     renderProcessDialog();
-    els.processDialog.showModal();
+    if (!els.processDialog.open) {
+      els.processDialog.showModal();
+    }
   }
 
   function renderProcessDialog() {
@@ -809,39 +1208,39 @@
     if (!task) {
       return;
     }
-    els.processSubtitle.textContent = task.name + ' · ' + (task.mcsm_target_path || '未配置目标路径');
+    els.processSubtitle.textContent = task.name + ' · ' + (task.mcsm_target_path || t('process.noTarget'));
     els.processCurrentText.textContent = task.current_detail
-      || (task.last_error ? '最近错误：' + task.last_error : '等待开始部署');
+      || (task.last_error ? t('process.lastError', { error: task.last_error }) : t('process.waiting'));
     var retries = Number(task.retry_count) || 0;
     if (retries > 0) {
       els.processRetryChip.style.display = '';
-      els.processRetryChip.textContent = retries + ' 次冷却重试';
+      els.processRetryChip.textContent = tn('process.retries', retries);
     } else {
       els.processRetryChip.style.display = 'none';
     }
 
     var meta = [];
-    meta.push('<span>阶段：' + esc(statusMeta(task, isTaskBusy(task)).label) + '</span>');
+    meta.push('<span>' + esc(t('process.meta.phase', { phase: statusMeta(task, isTaskBusy(task)).label })) + '</span>');
     if (task.current_version || task.latest_version) {
-      meta.push('<span>版本：' + esc(task.current_version || '未部署') + ' → ' + esc(task.latest_version || '—') + '</span>');
+      meta.push('<span>' + esc(t('process.meta.version', { current: task.current_version || t('tasks.notDeployed'), latest: task.latest_version || '—' })) + '</span>');
     }
     if (task.last_updated_at) {
-      meta.push('<span>上次部署：' + esc(formatRelative(task.last_updated_at)) + '</span>');
+      meta.push('<span>' + esc(t('process.meta.lastDeploy', { time: formatRelative(task.last_updated_at) })) + '</span>');
     }
     if (task.restart_deferred) {
-      meta.push('<span>重启已交由统一队列</span>');
+      meta.push('<span>' + esc(t('process.meta.restartQueued')) + '</span>');
     }
     els.processMeta.innerHTML = meta.join('');
 
     var steps = task.steps || [];
     if (!steps.length) {
-      els.processTimeline.innerHTML = '<li class="process-empty">尚未执行部署。点击「立即更新」后，这里会显示内部步骤。</li>';
+      els.processTimeline.innerHTML = '<li class="process-empty">' + esc(t('process.empty')) + '</li>';
       return;
     }
     var html = '';
     for (var index = 0; index < steps.length; index += 1) {
       var step = steps[index];
-      var status = step.status || 'pending';
+      var status = KNOWN_STEP_STATUS.test(step.status || '') ? step.status : 'pending';
       var marker;
       if (status === 'active') {
         marker = '<span class="spinner spinner-sm"></span>';
@@ -853,20 +1252,21 @@
       var finished = step.finished_at ? formatTime(step.finished_at) : '';
       var metaLine = '';
       if (started) {
-        metaLine = started + (finished ? ' → ' + finished : ' · 进行中');
+        metaLine = started + (finished ? ' → ' + finished : ' · ' + t('tasks.progress.inProgress'));
       }
       if (step.started_at && step.finished_at) {
         var duration = Math.max(0, step.finished_at - step.started_at);
         metaLine += ' · ' + (duration < 1000 ? '&lt;1s' : Math.round(duration / 1000) + 's');
       }
       var attempts = Number(step.attempts) || 0;
-      html += '<li class="process-step is-' + esc(status) + '">'
+      var title = I18N.messages['process.step.' + step.key] || step.label || step.key;
+      html += '<li class="process-step is-' + status + '">'
         + '<span class="process-marker">' + marker + '</span>'
         + '<div>'
-        +   '<div class="process-step-title"><span>' + esc(step.label || step.key) + '</span>'
-        +     (attempts > 0 ? '<span class="process-attempts">重试 ' + attempts + ' 次</span>' : '')
+        +   '<div class="process-step-title"><span>' + esc(title) + '</span>'
+        +     (attempts > 0 ? '<span class="process-attempts">' + esc(tn('process.attempts', attempts)) + '</span>' : '')
         +   '</div>'
-        +   '<p class="process-step-detail">' + esc(step.detail || (status === 'pending' ? '等待执行' : '')) + '</p>'
+        +   '<p class="process-step-detail">' + esc(step.detail || (status === 'pending' ? t('process.pendingStep') : '')) + '</p>'
         +   (metaLine ? '<div class="process-step-meta">' + metaLine + '</div>' : '')
         + '</div>'
         + '</li>';
@@ -874,20 +1274,35 @@
     els.processTimeline.innerHTML = html;
   }
 
+  /// A retry only makes sense when the failure may be transient.
+  function retryable(error) {
+    return !error || !error.status || error.status >= 500 || error.status === 408 || error.status === 429 || error.code === 'timeout' || error.code === 'network';
+  }
+
   async function triggerTask(id, action) {
     var task = findTask(id);
     if (!task || isTaskBusy(task)) {
       return;
     }
+    // Mark the request as in flight before awaiting so a double click
+    // cannot start the same operation twice.
+    store.inFlight.add(id);
+    renderTasks();
     try {
       var result = await api('/api/tasks/' + encodeURIComponent(id) + '/' + action, { method: 'POST' });
-      store.pending.set(id, { started: Date.now(), seenBusy: false, action: action });
-      showSnackbar(result.message || '操作已开始', '查看日志', openLogs);
-      renderTasks();
+      store.pending.set(id, { started: serverNow(), seenBusy: false, action: action });
+      showSnackbar(result.message || t('tasks.snackbar.' + (action === 'check' ? 'checkStarted' : 'updateStarted'), { name: task.name }), t('common.viewLogs'), openLogs);
       scheduleRefresh(350);
     } catch (error) {
-      showSnackbar(error.message, '重试', function () { triggerTask(id, action); });
+      if (retryable(error)) {
+        showSnackbar(error.message, t('common.retry'), function () { triggerTask(id, action); });
+      } else {
+        showSnackbar(error.message, t('common.close'), null);
+      }
       refreshStatus();
+    } finally {
+      store.inFlight.delete(id);
+      renderTasks();
     }
   }
 
@@ -900,15 +1315,13 @@
       var result = await api('/api/check-all', { method: 'POST' });
       store.pendingCheckAll = true;
       store.checkAllSeenBusy = false;
-      store.checkAllStarted = Date.now();
-      els.systemChip.classList.add('is-busy');
-      els.systemChip.classList.remove('is-warning');
-      els.systemChipLabel.textContent = '全局检查中';
-      showSnackbar(result.message || '全局检查已开始', '查看日志', openLogs);
+      store.checkAllStarted = serverNow();
+      setSystemChip('is-busy', 'overview.chip.checking');
+      showSnackbar(result.message || t('tasks.snackbar.checkAllStarted'), t('common.viewLogs'), openLogs);
       scheduleRefresh(400);
     } catch (error) {
       setButtonLoading(els.checkAllButton, false);
-      showSnackbar(error.message, '关闭', null);
+      showSnackbar(error.message, retryable(error) ? t('common.retry') : t('common.close'), retryable(error) ? triggerCheckAll : null);
     }
     updateTopButton();
   }
@@ -924,6 +1337,9 @@
     els.batchButton.classList.toggle('is-loading', busy);
     els.batchButton.disabled = busy;
     els.restartBadge.classList.toggle('is-loading', busy);
+    if (els.batchDialog.open) {
+      els.batchSubmitButton.disabled = busy || !canWrite();
+    }
   }
 
   function renderRestartBadge() {
@@ -932,7 +1348,7 @@
       : (store.restarts || []).filter(function (item) { return item.status === 'pending'; }).length;
     if (count > 0) {
       els.restartBadge.style.display = 'inline-flex';
-      els.restartBadgeText.textContent = count + ' 个待重启';
+      els.restartBadgeText.textContent = tn('tasks.restartBadge', count);
     } else {
       els.restartBadge.style.display = 'none';
     }
@@ -963,10 +1379,12 @@
   function shortId(value) {
     var text = String(value || '');
     if (text.length <= 14) {
-      return text || '实例未配置';
+      return text || t('common.instanceNotSet');
     }
     return text.slice(0, 8) + '…' + text.slice(-4);
   }
+
+  // Formatting ----------------------------------------------------------------
 
   function formatTime(value) {
     if (!value) {
@@ -976,28 +1394,36 @@
     if (Number.isNaN(date.getTime())) {
       return '—';
     }
-    return date.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    return date.toLocaleTimeString(I18N.lang, { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
   }
 
   function formatRelative(value) {
     if (!value) {
       return '—';
     }
-    var delta = Math.max(0, Date.now() - value);
-    if (delta < 10000) {
-      return '刚刚';
+    var delta = serverNow() - value;
+    var magnitude = Math.abs(delta);
+    var rtf = I18N.relativeFormat;
+    if (!rtf) {
+      return formatDateTime(value);
     }
-    if (delta < 60000) {
-      return Math.floor(delta / 1000) + ' 秒前';
+    var past = delta > 0 ? -1 : 1;
+    if (magnitude < 10000) {
+      return rtf.format(0, 'second');
     }
-    if (delta < 3600000) {
-      return Math.floor(delta / 60000) + ' 分钟前';
+    if (magnitude < 60000) {
+      return rtf.format(past * Math.round(magnitude / 1000), 'second');
     }
-    if (delta < 86400000) {
-      return Math.floor(delta / 3600000) + ' 小时前';
+    if (magnitude < 3600000) {
+      return rtf.format(past * Math.round(magnitude / 60000), 'minute');
     }
-    var date = new Date(value);
-    return date.toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' });
+    if (magnitude < 86400000) {
+      return rtf.format(past * Math.round(magnitude / 3600000), 'hour');
+    }
+    if (magnitude < 7 * 86400000) {
+      return rtf.format(past * Math.round(magnitude / 86400000), 'day');
+    }
+    return formatDateTime(value);
   }
 
   function formatUptime(seconds) {
@@ -1006,12 +1432,12 @@
     var hours = Math.floor((value % 86400) / 3600);
     var minutes = Math.floor((value % 3600) / 60);
     if (days > 0) {
-      return days + ' 天 ' + hours + ' 小时';
+      return t('time.daysHours', { d: formatNumber(days), h: formatNumber(hours) });
     }
     if (hours > 0) {
-      return hours + ' 小时 ' + minutes + ' 分';
+      return t('time.hoursMinutes', { h: formatNumber(hours), m: formatNumber(minutes) });
     }
-    return minutes + ' 分';
+    return t('time.minutes', { m: formatNumber(minutes) });
   }
 
   function formatCountdown(seconds) {
@@ -1030,7 +1456,7 @@
   function formatBytes(value) {
     var bytes = Number(value) || 0;
     if (bytes < 1024) {
-      return bytes + ' B';
+      return formatNumber(bytes) + ' B';
     }
     if (bytes < 1024 * 1024) {
       return (bytes / 1024).toFixed(1) + ' KB';
@@ -1058,7 +1484,7 @@
     if (Number.isNaN(date.getTime())) {
       return '—';
     }
-    return date.toLocaleString('zh-CN', {
+    return date.toLocaleString(I18N.lang, {
       month: '2-digit',
       day: '2-digit',
       hour: '2-digit',
@@ -1075,21 +1501,29 @@
     var year = date.getFullYear();
     var month = String(date.getMonth() + 1).padStart(2, '0');
     var day = String(date.getDate()).padStart(2, '0');
-    var hour = String(date.getHours()).padStart(2, '0');
-    var minute = String(date.getMinutes()).padStart(2, '0');
+    var hour = date.getHours().padStart(2, '0');
+    var minute = date.getMinutes().padStart(2, '0');
     return year + '-' + month + '-' + day + 'T' + hour + ':' + minute;
   }
 
+  // Batch deployment ----------------------------------------------------------
+
   async function openBatchDialog() {
-    if (!store.config) {
-      await loadConfig();
+    if (els.batchDialog.open) {
+      return;
     }
+    // Always read the configuration afresh so the plan is based on what is
+    // stored now, not on a copy loaded when the page opened.
+    await loadConfig();
     if (!store.config) {
-      showSnackbar('配置尚未加载完成，请稍后重试', '关闭', null);
+      showSnackbar(t('batch.configPending'), t('common.close'), null);
+      return;
+    }
+    if (els.batchDialog.open) {
       return;
     }
     clearFormError(els.batchFormError);
-    setButtonLoading(els.batchSubmitButton, false);
+    markField('field-batch-restart-at', false);
     renderBatchTasks();
     var defaultAt = new Date(Date.now() + 15 * 60000);
     defaultAt.setSeconds(0, 0);
@@ -1097,25 +1531,27 @@
     els.batchRestartAt.value = localDateTimeValue(defaultAt.getTime());
     renderRestartList();
     els.batchDialog.showModal();
+    updateBatchButton();
   }
 
   function renderBatchTasks() {
     var tasks = (store.config.tasks || []).filter(function (task) { return task.enabled !== false; });
     if (!tasks.length) {
-      els.batchTaskList.innerHTML = '<div class="batch-empty">没有已启用的任务</div>';
+      els.batchTaskList.innerHTML = '<div class="batch-empty">' + esc(t('batch.noTasks')) + '</div>';
       els.batchSelectAll.checked = false;
       updateBatchSelection();
       return;
     }
     els.batchTaskList.innerHTML = tasks.map(function (task) {
       return '<label class="batch-task">'
-        + '<input type="checkbox" value="' + esc(task.id) + '" checked>'
+        + '<input type="checkbox" value="' + esc(task.id) + '"' + (canWrite() ? ' checked' : ' disabled') + '>'
         + '<span class="batch-task-main"><span class="batch-task-name">' + esc(task.name) + '</span>'
         + '<span class="batch-task-meta">' + esc(shortId(task.mcsm_instance_uuid)) + ' · ' + esc(task.mcsm_target_path) + '</span></span>'
         + '<span class="batch-task-provider">' + esc(platformLabel(task.source_type)) + '</span>'
         + '</label>';
     }).join('');
-    els.batchSelectAll.checked = true;
+    els.batchSelectAll.checked = canWrite();
+    els.batchSelectAll.disabled = !canWrite();
     updateBatchSelection();
   }
 
@@ -1128,7 +1564,7 @@
   function updateBatchSelection() {
     var all = Array.prototype.slice.call(els.batchTaskList.querySelectorAll('input[type="checkbox"]'));
     var selected = selectedBatchIds();
-    els.batchSelectedCount.textContent = selected.length + ' 个任务';
+    els.batchSelectedCount.textContent = tn('batch.selectedCount', selected.length);
     els.batchSelectAll.checked = all.length > 0 && selected.length === all.length;
     els.batchSelectAll.indeterminate = selected.length > 0 && selected.length < all.length;
   }
@@ -1146,14 +1582,14 @@
     clearFormError(els.batchFormError);
     var ids = selectedBatchIds();
     if (!ids.length) {
-      showFormError(els.batchFormError, els.batchFormErrorText, '请至少选择一个任务');
+      showFormError(els.batchFormError, els.batchFormErrorText, t('batch.selectOne'));
       return;
     }
     var restartAt = els.batchRestartAt.value ? new Date(els.batchRestartAt.value).getTime() : NaN;
-    var restartAtOk = Number.isFinite(restartAt) && restartAt > Date.now() + 5000;
+    var restartAtOk = Number.isFinite(restartAt) && restartAt > serverNow() + 5000;
     markField('field-batch-restart-at', !restartAtOk);
     if (!restartAtOk) {
-      showFormError(els.batchFormError, els.batchFormErrorText, '请选择一个至少 5 秒之后的统一重启时间');
+      showFormError(els.batchFormError, els.batchFormErrorText, t('batch.timeTooSoon'));
       return;
     }
     setButtonLoading(els.batchSubmitButton, true);
@@ -1168,15 +1604,19 @@
       });
       store.pendingBatch = true;
       store.batchSeenActive = false;
-      store.batchStarted = Date.now();
-      setButtonLoading(els.batchSubmitButton, false);
+      store.batchStarted = serverNow();
       els.batchDialog.close();
-      showSnackbar(result.message || '批量部署已开始', '查看日志', openLogs);
+      showSnackbar(result.message || t('batch.snackbar.started', { n: formatNumber(ids.length) }), t('common.viewLogs'), openLogs);
       scheduleRefresh(400);
-      updateBatchButton();
     } catch (error) {
+      if (els.batchDialog.open) {
+        showFormError(els.batchFormError, els.batchFormErrorText, error.message);
+      } else {
+        showSnackbar(error.message, t('common.close'), null);
+      }
+    } finally {
       setButtonLoading(els.batchSubmitButton, false);
-      showFormError(els.batchFormError, els.batchFormErrorText, error.message);
+      updateBatchButton();
     }
   }
 
@@ -1188,28 +1628,21 @@
       return left.restart_at - right.restart_at;
     }).slice(0, 8);
     if (!items.length) {
-      els.restartList.innerHTML = '<div class="scheduled-empty">暂无待执行的重启计划</div>';
+      els.restartList.innerHTML = '<div class="scheduled-empty">' + esc(t('batch.emptyRestarts')) + '</div>';
       return;
     }
-    var statusLabels = {
-      pending: '待执行',
-      running: '执行中',
-      done: '已完成',
-      failed: '失败',
-      cancelled: '已取消'
-    };
     els.restartList.innerHTML = items.map(function (restart) {
       var failed = restart.status === 'failed';
       var pending = restart.status === 'pending';
-      var subtitle = formatDateTime(restart.restart_at) + ' · ' + (restart.restart_mode === 'stop_then_open' ? '停止后启动' : '直接重启');
+      var subtitle = formatDateTime(restart.restart_at) + ' · ' + t(restart.restart_mode === 'stop_then_open' ? 'batch.mode.stopThenOpen' : 'batch.mode.restart') + ' · ' + t('batch.status.' + (restart.status || 'pending'));
       if (restart.last_error) {
         subtitle += ' · ' + restart.last_error;
       }
       return '<div class="scheduled-item' + (failed ? ' is-failed' : '') + '">'
         + '<span class="scheduled-icon" aria-hidden="true">' + icon(pending ? 'clock' : (failed ? 'alert' : 'check')) + '</span>'
-        + '<span class="scheduled-main"><span class="scheduled-title">' + esc(restart.instance_label || shortId(restart.instance_uuid)) + ' · ' + esc(statusLabels[restart.status] || restart.status) + '</span>'
+        + '<span class="scheduled-main"><span class="scheduled-title">' + esc(restart.instance_label || shortId(restart.instance_uuid)) + '</span>'
         + '<span class="scheduled-meta" title="' + esc(subtitle) + '">' + esc(subtitle) + '</span></span>'
-        + (pending ? '<button type="button" class="btn btn-ghost btn-sm" data-cancel-restart="' + esc(restart.id) + '">取消</button>' : '')
+        + (pending && canWrite() ? '<button type="button" class="btn btn-ghost btn-sm" data-cancel-restart="' + esc(restart.id) + '">' + esc(t('common.cancel')) + '</button>' : '')
         + '</div>';
     }).join('');
   }
@@ -1221,7 +1654,11 @@
     }
     var id = button.getAttribute('data-cancel-restart');
     var restart = (store.restarts || []).find(function (item) { return item.id === id; });
-    var confirmed = await showConfirm('取消统一重启', '将取消 ' + (restart ? (restart.instance_label || shortId(restart.instance_uuid)) : '该实例') + ' 的计划重启，但不会回滚已部署的文件。', '取消计划');
+    var confirmed = await showConfirm(
+      t('batch.cancelConfirm.title'),
+      t('batch.cancelConfirm.body', { instance: restart ? (restart.instance_label || shortId(restart.instance_uuid)) : t('batch.thisInstance') }),
+      t('batch.cancelConfirm.action')
+    );
     if (!confirmed) {
       return;
     }
@@ -1229,40 +1666,48 @@
       await api('/api/restarts/' + encodeURIComponent(id), { method: 'DELETE' });
       await refreshStatus();
       renderRestartList();
-      showSnackbar('已取消统一重启', '关闭', null);
+      showSnackbar(t('batch.cancelled'), t('common.close'), null);
     } catch (error) {
-      showSnackbar(error.message, '关闭', null);
+      showSnackbar(error.message, t('common.close'), null);
     }
   }
 
-  async function loadConfig() {
+  // Configuration -------------------------------------------------------------
+
+  async function loadConfig(options) {
     try {
       var response = await api('/api/config');
       store.config = response.config;
       store.meta = response.meta;
       if (store.config && store.config.tasks) {
-        els.taskCountBadge.textContent = String(store.config.tasks.length);
+        els.taskCountBadge.textContent = formatNumber(store.config.tasks.length);
       }
       if (els.settingsDialog.open) {
         populateSettings();
       }
     } catch (error) {
-      showSnackbar('配置加载失败：' + error.message, '重试', function () { loadConfig(); });
+      if (!(options && options.silent)) {
+        showSnackbar(t('config.loadFailed', { error: error.message }), t('common.retry'), function () { loadConfig(); });
+      }
     }
   }
 
   async function openTaskDialog(id) {
-    if (!store.config) {
-      await loadConfig();
+    if (els.taskDialog.open) {
+      return;
     }
+    await loadConfig({ silent: true });
     if (!store.config) {
-      showSnackbar('配置尚未加载完成，请稍后重试', '关闭', null);
+      showSnackbar(t('batch.configPending'), t('common.close'), null);
+      return;
+    }
+    if (els.taskDialog.open) {
       return;
     }
     resetTaskForm();
     var task = id ? findConfigTask(id) : null;
     if (task) {
-      els.taskDialogTitle.textContent = '编辑更新任务';
+      els.taskDialogTitle.textContent = t('task.edit');
       els.taskForm.setAttribute('data-edit-id', task.id);
       els.taskName.value = task.name || '';
       els.taskSourceType.value = task.source_type || 'github';
@@ -1281,7 +1726,7 @@
       setCategory(task.category || 'auto');
       els.taskDeleteButton.style.display = 'inline-flex';
     } else {
-      els.taskDialogTitle.textContent = '新增更新任务';
+      els.taskDialogTitle.textContent = t('task.new');
       els.taskForm.setAttribute('data-edit-id', '');
       els.taskSourceType.value = 'github';
       els.taskRestart.checked = true;
@@ -1342,17 +1787,10 @@
     var isModrinth = type === 'modrinth';
     var isCurseforge = type === 'curseforge';
     var isSpigot = type === 'spigot';
-    var labels = {
-      github: ['GitHub 仓库', 'owner/repository', '例如 EssentialsX/Essentials'],
-      modrinth: ['Modrinth 项目', 'project-slug 或 project ID', '例如 fabric-api；版本由 Minecraft/加载器筛选'],
-      curseforge: ['CurseForge 项目 ID', '数字项目 ID', '例如 306612；需要在设置中配置 API Key'],
-      spigot: ['Spigot 资源 ID', '数字资源 ID', '例如 9089；外部托管资源可能无法自动下载']
-    };
-    var meta = labels[type] || labels.github;
-    els.taskSourceLabel.textContent = meta[0];
-    els.taskRepo.placeholder = meta[1];
-    els.taskSourceHint.textContent = meta[2];
-    els.taskSourceError.textContent = isGithub ? '请输入 owner/repository 格式' : (isSpigot || isCurseforge ? '请输入数字 ID' : '请输入 Modrinth 项目标识');
+    els.taskSourceLabel.textContent = t('task.source.' + type);
+    els.taskRepo.placeholder = t('task.source.' + type + '.placeholder');
+    els.taskSourceHint.textContent = t('task.source.' + type + '.hint');
+    els.taskSourceError.textContent = t(type === 'github' ? 'task.source.error.github' : ((isSpigot || isCurseforge) ? 'task.source.error.numeric' : 'task.source.error.modrinth'));
     els.taskPlatformFilters.style.display = (isModrinth || isCurseforge) ? '' : 'none';
     document.getElementById('field-task-regex').style.display = isSpigot ? 'none' : '';
     els.taskPrereleaseRow.style.display = isSpigot ? 'none' : '';
@@ -1369,6 +1807,13 @@
       seen[key] = true;
       return true;
     });
+  }
+
+  /// Empty input is not a number; silently treating it as 0 would save a
+  /// wrong value.
+  function parseNumber(value) {
+    var text = String(value === undefined || value === null ? '' : value).trim();
+    return text === '' ? NaN : Number(text);
   }
 
   function onTaskSubmit(event) {
@@ -1408,7 +1853,8 @@
     markField('field-task-repo', !sourceOk);
     valid = sourceOk && valid;
 
-    var regexOk = sourceType === 'spigot' ? true : (sourceType === 'github' ? regex.length > 0 : true);
+    var regexMissing = sourceType === 'github' && regex.length === 0;
+    var regexOk = sourceType === 'spigot' ? true : !regexMissing;
     if (regexOk && regex.length > 0) {
       try {
         new RegExp(regex);
@@ -1416,6 +1862,7 @@
         regexOk = false;
       }
     }
+    els.taskRegexError.textContent = t(regexMissing ? 'task.regex.required' : 'task.regex.error');
     markField('field-task-regex', !regexOk);
     valid = regexOk && valid;
 
@@ -1445,14 +1892,14 @@
     var targetOk = target.length > 1 && target.indexOf('..') === -1;
     if (cleanupOld && !targetIsDir) {
       targetOk = false;
-      showFormError(els.taskFormError, els.taskFormErrorText, '启用旧文件清理时，目标路径必须是目录（以 / 结尾），不能是单个文件。');
+      showFormError(els.taskFormError, els.taskFormErrorText, t('task.cleanupDirError'));
     }
     markField('field-task-target', !targetOk);
     valid = targetOk && valid;
 
     if (!valid) {
       if (!els.taskFormError.classList.contains('is-visible')) {
-        showFormError(els.taskFormError, els.taskFormErrorText, '请修正表单中的高亮字段后再保存。');
+        showFormError(els.taskFormError, els.taskFormErrorText, t('settings.fixFields'));
       }
       return;
     }
@@ -1493,23 +1940,9 @@
     if (!replaced) {
       tasks.push(task);
     }
-    persistTaskForm(tasks);
-  }
-
-  async function persistTaskForm(tasks) {
-    setButtonLoading(els.taskSubmitButton, true);
-    try {
-      var response = await api('/api/config', { method: 'POST', body: JSON.stringify(buildConfigPayload(tasks)) });
-      store.config = response.config;
-      store.meta = response.meta;
-      setButtonLoading(els.taskSubmitButton, false);
-      els.taskDialog.close();
-      await refreshStatus();
-      showSnackbar('任务配置已保存', '查看日志', openLogs);
-    } catch (error) {
-      setButtonLoading(els.taskSubmitButton, false);
-      showFormError(els.taskFormError, els.taskFormErrorText, error.message);
-    }
+    saveConfiguration(buildConfigPayload(tasks), els.taskDialog, els.taskFormError, els.taskFormErrorText, els.taskSubmitButton, function () {
+      showSnackbar(t('task.saved'), t('common.viewLogs'), openLogs);
+    });
   }
 
   async function onTaskDelete() {
@@ -1519,34 +1952,66 @@
     }
     var task = findTask(editId);
     if (task && isTaskBusy(task)) {
-      showSnackbar('任务正在执行，暂时不能删除', '关闭', null);
+      showSnackbar(t('task.busyDelete'), t('common.close'), null);
       return;
     }
-    var confirmed = await showConfirm('删除更新任务', '将删除「' + (task ? task.name : editId) + '」的配置。已经部署到服务器的文件不会被删除。', '删除任务');
+    var configTask = findConfigTask(editId);
+    var confirmed = await showConfirm(
+      t('task.deleteConfirm.title'),
+      t('task.deleteConfirm.body', { name: task ? task.name : (configTask ? configTask.name : editId) }),
+      t('task.delete')
+    );
     if (!confirmed) {
       return;
     }
     var tasks = (store.config.tasks || []).filter(function (item) { return item.id !== editId; });
-    setButtonLoading(els.taskSubmitButton, true);
+    setButtonLoading(els.taskDeleteButton, true);
+    await saveConfiguration(buildConfigPayload(tasks), els.taskDialog, els.taskFormError, els.taskFormErrorText, els.taskDeleteButton, function () {
+      showSnackbar(t('task.deleted'), t('common.close'), null);
+    });
+  }
+
+  /// Posts a complete configuration, closing `dialog` on success. A stale
+  /// copy (changed elsewhere meanwhile) is rejected by the server; the
+  /// cached copy is dropped so the next attempt starts from the current one.
+  async function saveConfiguration(payload, dialog, errorBox, errorText, button, onSuccess) {
+    setButtonLoading(button, true);
     try {
-      var response = await api('/api/config', { method: 'POST', body: JSON.stringify(buildConfigPayload(tasks)) });
+      var response = await api('/api/config', { method: 'POST', body: JSON.stringify(payload) });
       store.config = response.config;
       store.meta = response.meta;
-      els.taskDialog.close();
+      setButtonLoading(button, false);
+      if (dialog && dialog.open) {
+        dialog.close();
+      }
       await refreshStatus();
-      showSnackbar('任务已删除', '关闭', null);
+      onSuccess();
     } catch (error) {
-      setButtonLoading(els.taskSubmitButton, false);
-      showFormError(els.taskFormError, els.taskFormErrorText, error.message);
+      setButtonLoading(button, false);
+      if (error.code === 'config_stale') {
+        store.config = null;
+      }
+      if (dialog && dialog.open) {
+        showFormError(errorBox, errorText, error.message);
+      } else {
+        showSnackbar(error.message, t('common.close'), null);
+      }
     }
   }
 
   async function openSettings() {
-    if (!store.config) {
-      await loadConfig();
+    if (!canConfigure()) {
+      return;
     }
+    if (els.settingsDialog.open) {
+      return;
+    }
+    await loadConfig({ silent: true });
     if (!store.config) {
-      showSnackbar('配置尚未加载完成，请稍后重试', '关闭', null);
+      showSnackbar(t('batch.configPending'), t('common.close'), null);
+      return;
+    }
+    if (els.settingsDialog.open) {
       return;
     }
     populateSettings();
@@ -1572,17 +2037,16 @@
     els.settingsGithubToken.value = '';
     els.settingsGithubApi.value = config.github.api_base || 'https://api.github.com';
     els.settingsCurseforgeKey.value = '';
-    els.curseforgeKeyHint.textContent = config.providers && config.providers.curseforge_api_key_set
-      ? '已配置 CurseForge Key，留空保持不变'
-      : '仅 CurseForge 来源需要；留空保持现有 Key 不变';
-    els.settingsCurseforgeKey.placeholder = config.providers && config.providers.curseforge_api_key_set
-      ? '已配置，留空保持不变'
-      : '输入 CurseForge API Key';
+    var curseforgeSet = Boolean(config.providers && config.providers.curseforge_api_key_set);
+    els.curseforgeKeyHint.textContent = curseforgeSet ? t('settings.curseforgeKey.keep') : t('settings.curseforgeKey.hint');
+    els.settingsCurseforgeKey.placeholder = curseforgeSet ? t('common.key.set') : t('settings.curseforgeKey.placeholder');
     els.settingsPath.textContent = store.meta ? store.meta.config_path : '—';
-    els.apiKeyHint.textContent = config.mcsm.api_key_set ? '已配置密钥，留空保持不变' : '当前未配置；填写后才能执行上传';
-    els.settingsApiKey.placeholder = config.mcsm.api_key_set ? '已配置，留空保持不变' : '输入 MCSM API Key';
-    els.githubTokenHint.textContent = config.github.token_set ? '已配置 Token，留空保持不变' : '留空则匿名访问（60 次/小时）';
-    els.settingsGithubToken.placeholder = config.github.token_set ? '已配置，留空保持不变' : 'ghp_…（可选）';
+    var apiKeySet = Boolean(config.mcsm.api_key_set);
+    els.apiKeyHint.textContent = apiKeySet ? t('settings.apiKey.keep') : t('settings.apiKey.unset');
+    els.settingsApiKey.placeholder = apiKeySet ? t('common.key.set') : t('settings.apiKey.placeholder');
+    var tokenSet = Boolean(config.github.token_set);
+    els.githubTokenHint.textContent = tokenSet ? t('settings.githubToken.keep') : t('settings.githubToken.anon');
+    els.settingsGithubToken.placeholder = tokenSet ? t('common.key.set') : t('settings.githubToken.placeholder');
     Array.prototype.forEach.call(els.settingsForm.querySelectorAll('.field'), function (field) {
       field.classList.remove('has-error');
     });
@@ -1596,11 +2060,11 @@
     }
     clearFormError(els.settingsFormError);
     var valid = true;
-    var interval = Number(els.settingsInterval.value);
-    var timeout = Number(els.settingsTimeout.value);
-    var apiInterval = Number(els.settingsApiInterval.value);
-    var apiRetries = Number(els.settingsApiRetries.value);
-    var urlThreshold = Number(els.settingsUrlThreshold.value);
+    var interval = parseNumber(els.settingsInterval.value);
+    var timeout = parseNumber(els.settingsTimeout.value);
+    var apiInterval = parseNumber(els.settingsApiInterval.value);
+    var apiRetries = parseNumber(els.settingsApiRetries.value);
+    var urlThreshold = parseNumber(els.settingsUrlThreshold.value);
     var baseUrl = els.settingsBaseUrl.value.trim();
     var githubApi = els.settingsGithubApi.value.trim();
 
@@ -1633,68 +2097,37 @@
     valid = githubApiOk && valid;
 
     if (!valid) {
-      showFormError(els.settingsFormError, els.settingsFormErrorText, '请修正表单中的高亮字段后再保存。');
+      showFormError(els.settingsFormError, els.settingsFormErrorText, t('settings.fixFields'));
       return;
     }
 
     var config = store.config;
-    var payload = {
-      server: {
-        bind: config.server.bind,
-        poll_interval_secs: interval,
-        state_file: config.server.state_file,
-        log_history: config.server.log_history
-      },
-      mcsm: {
-        base_url: baseUrl,
-        api_key: els.settingsApiKey.value.trim(),
-        timeout_secs: timeout,
-        restart_mode: els.settingsRestartMode.value,
-        daemon_scheme: els.settingsDaemonScheme.value || null,
-        accept_invalid_certs: els.settingsInsecure.checked,
-        api_min_interval_ms: apiInterval,
-        api_retry_attempts: apiRetries,
-        url_download_threshold_mb: urlThreshold,
-        allowed_daemon_hosts: config.mcsm.allowed_daemon_hosts || [],
-        cleanup_max_files: config.mcsm.cleanup_max_files == null ? 5 : config.mcsm.cleanup_max_files
-      },
-      github: {
-        api_base: githubApi,
-        token: els.settingsGithubToken.value.trim(),
-        user_agent: config.github.user_agent
-      },
-      providers: {
-        modrinth_base: config.providers.modrinth_base,
-        curseforge_base: config.providers.curseforge_base,
-        curseforge_api_key: els.settingsCurseforgeKey.value.trim(),
-        spiget_base: config.providers.spiget_base,
-        user_agent: config.providers.user_agent
-      },
-      sso: config.sso || {},
-      tasks: config.tasks || []
-    };
-    saveSettings(payload);
+    var payload = buildConfigPayload(config.tasks || []);
+    payload.server.poll_interval_secs = interval;
+    payload.mcsm.base_url = baseUrl;
+    payload.mcsm.api_key = els.settingsApiKey.value.trim();
+    payload.mcsm.timeout_secs = timeout;
+    payload.mcsm.restart_mode = els.settingsRestartMode.value;
+    payload.mcsm.daemon_scheme = els.settingsDaemonScheme.value || null;
+    payload.mcsm.accept_invalid_certs = els.settingsInsecure.checked;
+    payload.mcsm.api_min_interval_ms = apiInterval;
+    payload.mcsm.api_retry_attempts = apiRetries;
+    payload.mcsm.url_download_threshold_mb = urlThreshold;
+    payload.github.api_base = githubApi;
+    payload.github.token = els.settingsGithubToken.value.trim();
+    payload.providers.curseforge_api_key = els.settingsCurseforgeKey.value.trim();
+    saveConfiguration(payload, els.settingsDialog, els.settingsFormError, els.settingsFormErrorText, els.settingsSubmitButton, function () {
+      showSnackbar(t('settings.saved'), t('common.viewLogs'), openLogs);
+    });
   }
 
-  async function saveSettings(payload) {
-    setButtonLoading(els.settingsSubmitButton, true);
-    try {
-      var response = await api('/api/config', { method: 'POST', body: JSON.stringify(payload) });
-      store.config = response.config;
-      store.meta = response.meta;
-      setButtonLoading(els.settingsSubmitButton, false);
-      els.settingsDialog.close();
-      await refreshStatus();
-      showSnackbar('系统设置已保存并生效', '查看日志', openLogs);
-    } catch (error) {
-      setButtonLoading(els.settingsSubmitButton, false);
-      showFormError(els.settingsFormError, els.settingsFormErrorText, error.message);
-    }
-  }
-
+  /// The whole configuration as the server expects it, with the revision
+  /// it was read under so stale writes are detected. Secrets are left
+  /// empty, which the server takes as "keep the stored one".
   function buildConfigPayload(tasks) {
     var config = store.config;
     return {
+      revision: store.meta && store.meta.revision ? store.meta.revision : undefined,
       server: {
         bind: config.server.bind,
         poll_interval_secs: config.server.poll_interval_secs,
@@ -1716,15 +2149,13 @@
       },
       github: {
         api_base: config.github.api_base,
-        token: '',
-        user_agent: config.github.user_agent
+        token: ''
       },
       providers: {
         modrinth_base: config.providers.modrinth_base,
         curseforge_base: config.providers.curseforge_base,
         curseforge_api_key: '',
-        spiget_base: config.providers.spiget_base,
-        user_agent: config.providers.user_agent
+        spiget_base: config.providers.spiget_base
       },
       sso: config.sso || {},
       tasks: tasks
@@ -1764,6 +2195,7 @@
   function showConfirm(title, message, confirmLabel) {
     return new Promise(function (resolve) {
       if (store.confirmResolver) {
+        // The previous question is abandoned; its promise answers "no".
         var previous = store.confirmResolver;
         store.confirmResolver = null;
         previous(false);
@@ -1771,11 +2203,12 @@
       store.confirmResolver = resolve;
       els.confirmTitle.textContent = title;
       els.confirmMessage.textContent = message;
-      els.confirmAccept.textContent = confirmLabel || '确认';
-      if (els.confirmDialog.open) {
-        els.confirmDialog.close();
+      els.confirmAccept.textContent = confirmLabel || t('common.confirm');
+      // `close()` fires its event asynchronously, which would resolve the
+      // new promise; an open dialog is therefore reused, not reopened.
+      if (!els.confirmDialog.open) {
+        els.confirmDialog.showModal();
       }
-      els.confirmDialog.showModal();
     });
   }
 
@@ -1790,18 +2223,35 @@
     }
   }
 
+  // Messages are queued so that several events in one poll do not replace
+  // each other.
   function showSnackbar(message, actionLabel, action) {
+    store.snackQueue.push({ message: message, actionLabel: actionLabel, action: typeof action === 'function' ? action : null });
+    if (!store.snackShowing) {
+      nextSnackbar();
+    }
+  }
+
+  function nextSnackbar() {
     window.clearTimeout(store.snackTimer);
-    els.snackbarText.textContent = message;
-    store.snackAction = typeof action === 'function' ? action : null;
-    if (store.snackAction && actionLabel) {
+    var item = store.snackQueue.shift();
+    if (!item) {
+      store.snackShowing = false;
+      els.snackbar.classList.remove('is-visible');
+      store.snackAction = null;
+      return;
+    }
+    store.snackShowing = true;
+    els.snackbarText.textContent = item.message;
+    store.snackAction = item.action;
+    if (item.action && item.actionLabel) {
       els.snackbarAction.style.display = 'inline-flex';
-      els.snackbarAction.textContent = actionLabel;
+      els.snackbarAction.textContent = item.actionLabel;
     } else {
       els.snackbarAction.style.display = 'none';
     }
     els.snackbar.classList.add('is-visible');
-    store.snackTimer = window.setTimeout(hideSnackbar, 5600);
+    store.snackTimer = window.setTimeout(nextSnackbar, SNACKBAR_MS);
   }
 
   function hideSnackbar() {
@@ -1809,6 +2259,20 @@
     els.snackbar.classList.remove('is-visible');
     store.snackAction = null;
   }
+
+  function pauseSnackbar(paused) {
+    if (store.snackPaused === paused || !store.snackShowing) {
+      return;
+    }
+    store.snackPaused = paused;
+    if (paused) {
+      window.clearTimeout(store.snackTimer);
+    } else {
+      store.snackTimer = window.setTimeout(nextSnackbar, SNACKBAR_MS);
+    }
+  }
+
+  // Live log ------------------------------------------------------------------
 
   function openLogs() {
     if (store.logCollapsed) {
@@ -1841,7 +2305,9 @@
 
   function applyLogState() {
     els.logDock.classList.toggle('is-collapsed', store.logCollapsed);
-    els.toggleLogsButton.setAttribute('aria-label', store.logCollapsed ? '展开日志面板' : '折叠日志面板');
+    var label = store.logCollapsed ? t('logs.expand.aria') : t('logs.collapse.aria');
+    els.toggleLogsButton.setAttribute('aria-label', label);
+    els.toggleLogsButton.title = t('logs.toggle.title');
     els.logToggleIcon.innerHTML = '<use href="#i-' + (store.logCollapsed ? 'chevron-up' : 'chevron-down') + '"></use>';
     syncLogMetrics();
   }
@@ -1854,33 +2320,61 @@
     document.documentElement.style.setProperty('--log-dock-height', height + 'px');
   }
 
-  function clearLogs() {
-    els.logBody.innerHTML = '<div class="log-empty" id="logEmpty">' + icon('terminal', 'icon-sm') + '等待后台日志事件…</div>';
-    store.logCount = 0;
-    els.logCount.textContent = '0 行';
+  function logEmptyHtml(text) {
+    return '<div class="log-empty" id="logEmpty">' + icon('terminal', 'icon-sm') + '<span data-log-empty>' + esc(text) + '</span></div>';
   }
 
+  function setLogCount(count) {
+    store.logCount = count;
+    els.logCount.textContent = tn('logs.count', count);
+  }
+
+  function clearLogs() {
+    els.logBody.innerHTML = logEmptyHtml(t('logs.empty'));
+    setLogCount(0);
+  }
+
+  /// The browser reconnects a failing `EventSource` by itself, but gives up
+  /// for good on some errors (e.g. a 5xx during a restart); reopen it then.
   function connectLogs() {
     if (store.source) {
       store.source.close();
     }
-    var source = new EventSource('/api/logs/stream');
+    // EventSource cannot set headers, so the background marker is a query
+    // parameter for the log stream.
+    var source = new EventSource('/api/logs/stream?background=1');
     store.source = source;
     source.onopen = function () {
-      if (store.logWasConnected) {
-        store.seenLogSeq.clear();
-        store.seenLogQueue = [];
-        els.logBody.innerHTML = '<div class="log-empty" id="logEmpty">' + icon('terminal', 'icon-sm') + '重新连接日志流，正在同步历史…</div>';
-        store.logCount = 0;
-        els.logCount.textContent = '0 行';
+      store.logRetries = 0;
+      if (store.logWasConnected && !document.getElementById('logEmpty')) {
+        // Keep what is on screen; the history replay is de-duplicated by seq.
+        var divider = document.createElement('div');
+        divider.className = 'log-divider';
+        divider.textContent = '— ' + t('logs.reconnected') + ' —';
+        els.logBody.appendChild(divider);
       }
       store.logWasConnected = true;
       els.logLive.classList.remove('is-offline');
       els.logLive.textContent = 'LIVE';
     };
     source.onerror = function () {
+      if (store.sessionEnded) {
+        return;
+      }
       els.logLive.classList.add('is-offline');
       els.logLive.textContent = 'RECONNECT';
+      if (source.readyState === EventSource.CLOSED) {
+        source.close();
+        if (store.source === source) {
+          store.source = null;
+        }
+        store.logRetries = Math.min(store.logRetries + 1, 6);
+        window.setTimeout(function () {
+          if (!store.sessionEnded) {
+            connectLogs();
+          }
+        }, Math.min(30000, 1000 * Math.pow(2, store.logRetries)));
+      }
     };
     source.onmessage = function (event) {
       try {
@@ -1926,8 +2420,7 @@
     while (body.childElementCount > 900) {
       body.removeChild(body.firstElementChild);
     }
-    store.logCount += 1;
-    els.logCount.textContent = store.logCount + ' 行';
+    setLogCount(store.logCount + 1);
     if (stick || store.logCount < 6) {
       body.scrollTop = body.scrollHeight;
     }

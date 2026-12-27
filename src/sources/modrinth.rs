@@ -1,8 +1,9 @@
 //! Modrinth v2: https://docs.modrinth.com/api/
 
 use crate::config::{ProvidersConfig, TaskConfig};
+use crate::i18n::Text;
 use crate::sources::{get_json, ResolvedArtifact};
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use regex::Regex;
 use reqwest::{Client, Url};
 use serde::Deserialize;
@@ -50,21 +51,37 @@ pub async fn resolve(
 ) -> Result<ResolvedArtifact> {
     let project = task.source_id();
     let base = config.modrinth_base.trim_end_matches('/');
-    let mut url = Url::parse(&format!("{base}/project/{project}/version"))
-        .with_context(|| format!("Modrinth API 地址无效: {base}"))?;
+    let mut url = Url::parse(&format!("{base}/project/{project}/version")).map_err(|error| {
+        anyhow!(Text::new(
+            "err.source.modrinth_base_invalid",
+            &[
+                ("base", base.to_string().into()),
+                ("error", error.to_string().into()),
+            ],
+        ))
+    })?;
     {
         let mut query = url.query_pairs_mut();
         if !task.game_versions.is_empty() {
             query.append_pair(
                 "game_versions",
-                &serde_json::to_string(&task.game_versions)
-                    .context("无法编码 Modrinth game_versions")?,
+                &serde_json::to_string(&task.game_versions).map_err(|error| {
+                    anyhow!(Text::new(
+                        "err.source.modrinth_encode_filter",
+                        &[("error", error.to_string().into())],
+                    ))
+                })?,
             );
         }
         if !task.loaders.is_empty() {
             query.append_pair(
                 "loaders",
-                &serde_json::to_string(&task.loaders).context("无法编码 Modrinth loaders")?,
+                &serde_json::to_string(&task.loaders).map_err(|error| {
+                    anyhow!(Text::new(
+                        "err.source.modrinth_encode_filter",
+                        &[("error", error.to_string().into())],
+                    ))
+                })?,
             );
         }
     }
@@ -85,14 +102,15 @@ pub async fn resolve(
         inspected = inspected.saturating_add(1);
         if let Some(file) = choose_file(version, &regex) {
             if file.url.trim().is_empty() {
-                bail!(
-                    "Modrinth 版本 {} 的文件缺少下载地址",
-                    version.version_number
-                );
+                bail!(Text::new(
+                    "err.source.modrinth_file_no_url",
+                    &[("version", version.version_number.clone().into())],
+                ));
             }
             return Ok(ResolvedArtifact {
                 provider: crate::config::SourceType::Modrinth,
                 version: version.version_number.clone(),
+                version_key: format!("modrinth:{}", version.id),
                 release_name: if version.name.trim().is_empty() {
                     version.version_number.clone()
                 } else {
@@ -119,15 +137,19 @@ pub async fn resolve(
         }
     }
     if inspected == 0 && skipped_prerelease > 0 {
-        bail!(
-            "没有匹配的 Modrinth 正式版本（已跳过 {skipped_prerelease} 个 beta/alpha 版本）。可在任务中开启预发布",
-        );
+        bail!(Text::new(
+            "err.source.modrinth_only_prerelease",
+            &[("skipped", skipped_prerelease.to_string().into())],
+        ));
     }
-    bail!(
-        "在 {} 个 Modrinth 版本中未找到匹配 {} 的资产（项目 {project}）",
-        inspected,
-        regex.as_str()
-    )
+    bail!(Text::new(
+        "err.source.modrinth_no_match",
+        &[
+            ("count", inspected.to_string().into()),
+            ("pattern", regex.as_str().into()),
+            ("project", project.to_string().into()),
+        ],
+    ))
 }
 
 fn versions_match_filters(task: &TaskConfig, version: &ModrinthVersion) -> bool {

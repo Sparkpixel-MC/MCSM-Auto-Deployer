@@ -7,10 +7,25 @@ use axum::Json;
 use serde_json::json;
 use std::sync::Arc;
 
-use super::authz;
-use super::is_public_path;
-use super::session_id_from_headers;
-use super::{operation_denied_page, permission_denied_page};
+use super::session::SessionLookup;
+use super::BACKGROUND_MARKER;
+use super::{is_public_path, operation_denied_page, session_id_from_headers, short_actor};
+
+/// Requests that merely keep the dashboard's live view going. They must carry
+/// a valid session but do not count as user activity for the idle timeout.
+/// Header for `fetch`, query parameter for `EventSource`.
+fn is_background_request(request: &Request) -> bool {
+    let header_marks = request
+        .headers()
+        .get(BACKGROUND_MARKER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim() == "1");
+    header_marks
+        || request
+            .uri()
+            .query()
+            .is_some_and(|query| query.split('&').any(|pair| pair == "background=1"))
+}
 
 pub async fn require_sso(
     State(state): State<Arc<AppState>>,
@@ -21,35 +36,73 @@ pub async fn require_sso(
     if is_public_path(&path) {
         return next.run(request).await;
     }
+    let l10n = crate::i18n::L10n::new(crate::i18n::negotiate_headers(request.headers()));
 
     let config = state.config_snapshot();
     if !config.sso.is_configured() {
-        return reject(&path, "sso_not_configured", "单点登录尚未配置");
+        return reject(
+            &path,
+            &l10n,
+            StatusCode::FORBIDDEN,
+            "sso_not_configured",
+            "api.sso_not_configured",
+        );
     }
 
-    let Some(session) = session_id_from_headers(request.headers())
-        .and_then(|session_id| state.auth.session(&session_id))
-    else {
-        return reject(&path, "sso_required", "未通过单点登录认证");
+    let Some(session_id) = session_id_from_headers(request.headers()) else {
+        return reject(
+            &path,
+            &l10n,
+            StatusCode::UNAUTHORIZED,
+            "sso_required",
+            "api.sso_required",
+        );
     };
-    let role = match authz::role_for(&state.config_path, &session.subject).await {
-        Ok(Some(role)) => role,
-        Ok(None) => return reject_permission(&path, &session.csrf),
-        Err(error) => {
-            tracing::warn!(
-                path = %authz::authuser_path(&state.config_path).display(),
-                error = %error,
-                "无法读取 authuser.json，拒绝访问"
+    let session = match state
+        .auth
+        .lookup(&session_id, config.sso.idle_timeout_seconds)
+    {
+        SessionLookup::Active(session) => session,
+        SessionLookup::Idle => {
+            state.logs.emit(
+                tracing::Level::INFO,
+                module_path!(),
+                None,
+                crate::i18n::Text::new("log.auth.session_idle", &[]),
             );
-            return reject_permission(&path, &session.csrf);
+            return reject(
+                &path,
+                &l10n,
+                StatusCode::UNAUTHORIZED,
+                "session_idle",
+                "api.session_idle",
+            );
+        }
+        SessionLookup::Expired | SessionLookup::Missing => {
+            return reject(
+                &path,
+                &l10n,
+                StatusCode::UNAUTHORIZED,
+                "sso_required",
+                "api.sso_required",
+            )
         }
     };
-    if !matches!(
+    let is_write = !matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
-    ) {
-        if !role.can_write() {
-            return reject_write(&path, &session.csrf);
+    );
+    // Session bookkeeping only: any signed-in role may report activity.
+    let is_session_ping = path == "/api/session";
+    if is_write {
+        if !is_session_ping {
+            if !session.role.can_write() {
+                return reject_write(&path, &l10n, &session.csrf, "api.readonly");
+            }
+            // Tasks and settings (including stored credentials) are admin-only.
+            if path == "/api/config" && !session.role.can_configure() {
+                return reject_write(&path, &l10n, &session.csrf, "api.admin_required");
+            }
         }
         let csrf = request
             .headers()
@@ -57,7 +110,7 @@ pub async fn require_sso(
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default();
         if csrf != session.csrf {
-            return reject_csrf(&path);
+            return reject_csrf(&path, &l10n);
         }
         // Origin is defense-in-depth for browsers. API clients that pass the
         // double-submit CSRF token are still accepted when Origin is absent.
@@ -67,51 +120,67 @@ pub async fn require_sso(
             .and_then(|value| value.to_str().ok())
         {
             if !origin_matches(origin, request.headers()) {
-                return reject_csrf(&path);
+                return reject_csrf(&path, &l10n);
             }
         }
-        let actor = short_actor(&session.subject);
-        tracing::info!(
-            actor = %actor,
-            method = %request.method(),
-            path = %path,
-            "审计：已认证写操作"
-        );
+        if !is_session_ping {
+            state.logs.emit(
+                tracing::Level::INFO,
+                module_path!(),
+                None,
+                crate::i18n::Text::new(
+                    "log.auth.audit_write",
+                    &[
+                        ("actor", short_actor(&session.subject).into()),
+                        ("method", request.method().to_string().into()),
+                        ("path", path.clone().into()),
+                    ],
+                ),
+            );
+        }
+    }
+    if !is_background_request(&request) {
+        state.auth.touch(&session_id);
     }
     next.run(request).await
 }
 
-fn reject(path: &str, code: &str, message: &str) -> Response {
+fn reject(
+    path: &str,
+    l10n: &crate::i18n::L10n,
+    status: StatusCode,
+    code: &str,
+    key: &str,
+) -> Response {
     if path.starts_with("/api/") {
         return (
-            StatusCode::FORBIDDEN,
+            status,
             Json(json!({
-                "error": message,
+                "error": l10n.tr(key),
                 "code": code,
             })),
         )
             .into_response();
     }
-    let mut response = (StatusCode::FORBIDDEN, Html(super::forbidden_page())).into_response();
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    response
+    html_error(status, super::forbidden_page(l10n))
 }
 
-fn reject_csrf(path: &str) -> Response {
+fn reject_csrf(path: &str, l10n: &crate::i18n::L10n) -> Response {
     if path.starts_with("/api/") {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
-                "error": "CSRF 校验失败",
+                "error": l10n.tr("api.csrf_invalid"),
                 "code": "csrf_invalid",
             })),
         )
             .into_response();
     }
-    let mut response = (StatusCode::FORBIDDEN, Html(super::forbidden_page())).into_response();
+    html_error(StatusCode::FORBIDDEN, super::forbidden_page(l10n))
+}
+
+fn html_error(status: StatusCode, body: String) -> Response {
+    let mut response = (status, Html(body)).into_response();
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
@@ -133,51 +202,44 @@ fn origin_matches(origin: &str, headers: &axum::http::HeaderMap) -> bool {
     }
 }
 
-fn short_actor(subject: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(subject.as_bytes());
-    let mut output = String::with_capacity(16);
-    for byte in digest.iter().take(8) {
-        use std::fmt::Write;
-        let _ = write!(output, "{byte:02x}");
-    }
-    output
-}
-
-fn reject_write(path: &str, csrf: &str) -> Response {
+fn reject_write(path: &str, l10n: &crate::i18n::L10n, csrf: &str, key: &str) -> Response {
     if path.starts_with("/api/") {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
-                "error": "当前账号没有写权限",
+                "error": l10n.tr(key),
                 "code": "no_permission",
             })),
         )
             .into_response();
     }
-    let mut response = (StatusCode::FORBIDDEN, Html(operation_denied_page(csrf))).into_response();
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    response
+    html_error(StatusCode::FORBIDDEN, operation_denied_page(l10n, csrf))
 }
 
-fn reject_permission(path: &str, csrf: &str) -> Response {
-    if path.starts_with("/api/") {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "error": "当前 SSO 用户无权访问后台",
-                "code": "no_permission",
-            })),
-        )
-            .into_response();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(uri: &str, header: Option<&str>) -> Request {
+        let mut builder = Request::builder().uri(uri);
+        if let Some(value) = header {
+            builder = builder.header(BACKGROUND_MARKER, value);
+        }
+        builder.body(axum::body::Body::empty()).expect("request")
     }
-    let mut response = (StatusCode::FORBIDDEN, Html(permission_denied_page(csrf))).into_response();
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    response
+
+    #[test]
+    fn background_marker_is_read_from_header_or_query() {
+        assert!(is_background_request(&request("/api/status", Some("1"))));
+        assert!(is_background_request(&request(
+            "/api/logs/stream?background=1",
+            None
+        )));
+        assert!(!is_background_request(&request("/api/status", None)));
+        assert!(!is_background_request(&request("/api/status", Some("0"))));
+        assert!(!is_background_request(&request(
+            "/api/logs/stream?xbackground=1&background=0",
+            None
+        )));
+    }
 }

@@ -5,6 +5,7 @@ mod auth;
 mod config;
 mod engine;
 mod github;
+mod i18n;
 mod logs;
 mod mcsm;
 mod sources;
@@ -15,11 +16,15 @@ use anyhow::{bail, Context, Result};
 use axum::{middleware, Router};
 use config::Config;
 use engine::Engine;
+use i18n::Text;
 use logs::{LogBus, LogLayer};
 use state::{is_real_secret, AppState};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
+use tracing::Level;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
@@ -31,19 +36,19 @@ async fn main() -> Result<()> {
     let log_bus = LogBus::new(config.server.log_history);
     init_logging(Arc::clone(&log_bus));
 
-    tracing::info!(
-        version = env!("CARGO_PKG_VERSION"),
-        config = %config_path.display(),
-        "MCSM-Auto-Deployer 正在启动"
+    log_bus.emit(
+        Level::INFO,
+        module_path!(),
+        None,
+        Text::new(
+            "log.main.starting",
+            &[
+                ("version", env!("CARGO_PKG_VERSION").into()),
+                ("config", config_path.display().to_string().into()),
+            ],
+        ),
     );
-    warn_about_placeholders(&config);
-    let authuser_path = auth::authuser_path(&config_path);
-    if !authuser_path.exists() {
-        tracing::warn!(
-            path = %authuser_path.display(),
-            "authuser.json 不存在；即使 SSO 认证成功，所有用户也会收到 403"
-        );
-    }
+    warn_about_placeholders(&config, &log_bus);
 
     let state = AppState::new(config.clone(), config_path.clone(), Arc::clone(&log_bus))
         .context("初始化应用状态失败")?;
@@ -59,32 +64,98 @@ async fn main() -> Result<()> {
             Arc::clone(&state),
             auth::require_sso,
         ))
-        .layer(middleware::from_fn(web::security_headers))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            web::security_headers,
+        ))
         .with_state(Arc::clone(&state));
 
     let listener = TcpListener::bind(&config.server.bind)
         .await
         .with_context(|| format!("无法监听 {}", config.server.bind))?;
-    tracing::info!(
-        bind = %config.server.bind,
-        url = %format!("http://{}", config.server.bind),
-        "Web 控制台已就绪"
+    log_bus.emit(
+        Level::INFO,
+        module_path!(),
+        None,
+        Text::new(
+            "log.main.console_ready",
+            &[
+                ("bind", config.server.bind.clone().into()),
+                ("url", format!("http://{}", config.server.bind).into()),
+            ],
+        ),
     );
-    tracing::info!(
-        tasks = config.tasks.len(),
-        interval_secs = config.server.poll_interval_secs,
-        "已加载自动部署任务"
+    log_bus.emit(
+        Level::INFO,
+        module_path!(),
+        None,
+        Text::new(
+            "log.main.tasks_loaded",
+            &[
+                ("tasks", config.tasks.len().to_string().into()),
+                (
+                    "interval",
+                    config.server.poll_interval_secs.to_string().into(),
+                ),
+            ],
+        ),
     );
 
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(shutdown_signal(Arc::clone(&state)))
     .await
     .context("Axum 服务异常退出")?;
-    tracing::info!("服务已停止");
+    wait_for_running_tasks(&state).await;
+    state.logs.emit(
+        Level::INFO,
+        module_path!(),
+        None,
+        Text::new("log.main.stopped", &[]),
+    );
     Ok(())
+}
+
+/// Gives deployments that are already running a bounded chance to finish
+/// before the process exits, so a routine restart does not cut an upload in
+/// half.
+async fn wait_for_running_tasks(state: &AppState) {
+    const LIMIT: Duration = Duration::from_secs(90);
+    let started = Instant::now();
+    let mut next_notice = Duration::from_secs(15);
+    loop {
+        let busy = state.busy_task_count();
+        if busy == 0 && !state.batch_active.load(Ordering::SeqCst) {
+            return;
+        }
+        if started.elapsed() >= LIMIT {
+            state.logs.emit(
+                Level::WARN,
+                module_path!(),
+                None,
+                Text::new(
+                    "log.main.shutdown_wait_timeout",
+                    &[("tasks", busy.to_string().into())],
+                ),
+            );
+            return;
+        }
+        if started.elapsed() >= next_notice {
+            state.logs.emit(
+                Level::INFO,
+                module_path!(),
+                None,
+                Text::new(
+                    "log.main.shutdown_waiting",
+                    &[("tasks", busy.to_string().into())],
+                ),
+            );
+            next_notice += Duration::from_secs(15);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 fn init_logging(log_bus: Arc<LogBus>) {
@@ -99,21 +170,61 @@ fn init_logging(log_bus: Arc<LogBus>) {
     }
 }
 
-fn warn_about_placeholders(config: &Config) {
+fn warn_about_placeholders(config: &Config, logs: &LogBus) {
     if !is_real_secret(&config.mcsm.api_key) {
-        tracing::warn!("MCSM API Key 尚未配置，上传与重启操作将无法执行");
+        logs.emit(
+            Level::WARN,
+            module_path!(),
+            None,
+            Text::new("log.startup.mcsm_key_missing", &[]),
+        );
     }
     if config.github.token.trim().is_empty() {
-        tracing::warn!("未配置 GitHub Token；匿名 API 限额为每小时 60 次，建议在设置中补充");
+        logs.emit(
+            Level::WARN,
+            module_path!(),
+            None,
+            Text::new("log.startup.github_token_missing", &[]),
+        );
     }
     if config.tasks.is_empty() {
-        tracing::warn!("当前没有任何更新任务，请点击右下角 + 新建任务");
+        logs.emit(
+            Level::WARN,
+            module_path!(),
+            None,
+            Text::new("log.startup.no_tasks", &[]),
+        );
     }
     let missing_sso = config.sso.missing_fields();
-    if !missing_sso.is_empty() {
-        tracing::warn!(
-            fields = ?missing_sso,
-            "SSO 配置不完整；受保护页面和 API 将返回 403。请在 config.toml 的 [sso] 段补全（不会记录字段值）"
+    if missing_sso.is_empty() {
+        logs.emit(
+            Level::INFO,
+            module_path!(),
+            None,
+            Text::new(
+                "log.startup.sso_ready",
+                &[
+                    ("endpoint", config.sso.endpoint.clone().into()),
+                    (
+                        "idle_timeout_secs",
+                        config.sso.idle_timeout_seconds.to_string().into(),
+                    ),
+                    (
+                        "session_ttl_secs",
+                        config.sso.session_ttl_seconds.to_string().into(),
+                    ),
+                ],
+            ),
+        );
+    } else {
+        logs.emit(
+            Level::WARN,
+            module_path!(),
+            None,
+            Text::new(
+                "log.startup.sso_incomplete",
+                &[("fields", missing_sso.join(", ").into())],
+            ),
         );
     }
     let placeholder_tasks = config
@@ -124,9 +235,14 @@ fn warn_about_placeholders(config: &Config) {
         })
         .count();
     if placeholder_tasks > 0 {
-        tracing::warn!(
-            count = placeholder_tasks,
-            "部分任务仍使用占位 daemon/instance UUID，请先完成配置"
+        logs.emit(
+            Level::WARN,
+            module_path!(),
+            None,
+            Text::new(
+                "log.startup.placeholder_tasks",
+                &[("count", placeholder_tasks.to_string().into())],
+            ),
         );
     }
 }
@@ -165,21 +281,39 @@ fn parse_config_path() -> Result<PathBuf> {
     Ok(path.unwrap_or_else(|| PathBuf::from("config.toml")))
 }
 
-async fn shutdown_signal() {
+/// Waits for Ctrl+C / SIGTERM, then tells every background loop and stream to
+/// end so `axum::serve` can return without waiting for open browser tabs.
+async fn shutdown_signal(state: Arc<AppState>) {
     #[cfg(unix)]
     {
         let mut terminate =
             match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
                 Ok(signal) => Some(signal),
                 Err(error) => {
-                    tracing::warn!(error = %error, "无法注册 SIGTERM 处理器，仅监听 Ctrl+C");
+                    state.logs.emit(
+                        Level::WARN,
+                        module_path!(),
+                        None,
+                        Text::new(
+                            "log.main.sigterm_register_failed",
+                            &[("error", error.to_string().into())],
+                        ),
+                    );
                     None
                 }
             };
         tokio::select! {
             result = tokio::signal::ctrl_c() => {
                 if let Err(error) = result {
-                    tracing::warn!(error = %error, "Ctrl+C 信号监听失败");
+                    state.logs.emit(
+                        Level::WARN,
+                        module_path!(),
+                        None,
+                        Text::new(
+                            "log.main.ctrl_c_failed",
+                            &[("error", error.to_string().into())],
+                        ),
+                    );
                 }
             }
             _ = async {
@@ -194,8 +328,22 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         if let Err(error) = tokio::signal::ctrl_c().await {
-            tracing::warn!(error = %error, "Ctrl+C 信号监听失败");
+            state.logs.emit(
+                Level::WARN,
+                module_path!(),
+                None,
+                Text::new(
+                    "log.main.ctrl_c_failed",
+                    &[("error", error.to_string().into())],
+                ),
+            );
         }
     }
-    tracing::info!("收到退出信号，正在优雅关闭");
+    state.logs.emit(
+        Level::INFO,
+        module_path!(),
+        None,
+        Text::new("log.main.shutdown_signal", &[]),
+    );
+    state.begin_shutdown();
 }

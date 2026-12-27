@@ -1,14 +1,14 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en" dir="ltr" data-mcsm-lang="en" class="i18n-pending">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
-  <meta name="description" content="MCSM-Auto-Deployer — GitHub Release 自动部署控制台">
+  <meta name="description" content="MCSM-Auto-Deployer — deployment console for Minecraft artifacts from GitHub, Modrinth, CurseForge and Spigot to MCSManager">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%231d1d1f'/%3E%3Cpath d='M12 4.3 18 7.6v6.9l-6 3.4v-5.8L5.9 8.9 12 5.5l4.1 2.1L18 7.6 12 4.3Zm-7 5.3v6.9l6 3.3v-5.8L5 9.6Zm14 0-6 3.3' fill='%23f5f5f7'/%3E%3C/svg%3E">
-  <title>MCSM-Auto-Deployer · 自动部署控制台</title>
+  <title>MCSM-Auto-Deployer</title>
 
   <style>
     /* =====================================================================
@@ -23,7 +23,7 @@
 
       --text: #1d1d1f;
       --text-2: #6e6e73;
-      --text-3: #86868b;
+      --text-3: #6e6e73;
 
       --hairline: rgba(0, 0, 0, 0.1);
       --hairline-strong: rgba(0, 0, 0, 0.16);
@@ -51,8 +51,11 @@
       --terminal-hairline: rgba(255, 255, 255, 0.08);
       --terminal-text: #f5f5f7;
       --terminal-text-2: #a1a1a6;
-      --terminal-text-3: #6e6e73;
+      --terminal-text-3: #8e8e93;
       --terminal-accent: #2997ff;
+      --terminal-warn: #ffb340;
+      --terminal-danger: #ff6961;
+      --danger-fill: #d70015;
 
       --scrim: rgba(0, 0, 0, 0.42);
       --shadow-card: 0 4px 18px rgba(0, 0, 0, 0.07);
@@ -88,7 +91,8 @@
 
         --text: #f5f5f7;
         --text-2: #a1a1a6;
-        --text-3: #86868b;
+        --text-3: #98989d;
+        --danger-fill: #c8102e;
 
         --hairline: rgba(255, 255, 255, 0.12);
         --hairline-strong: rgba(255, 255, 255, 0.2);
@@ -444,6 +448,54 @@
     .icon-btn:active { transform: scale(0.94); }
     .icon-btn .icon { width: 18px; height: 18px; }
 
+    .user-chip {
+      height: 32px;
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      max-width: 220px;
+      padding: 0 12px 0 4px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      color: var(--text-2);
+    }
+
+    .user-avatar {
+      width: 24px;
+      height: 24px;
+      flex: none;
+      display: grid;
+      place-items: center;
+      border-radius: 50%;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+    }
+
+    .user-copy {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      line-height: 1.15;
+    }
+
+    .user-name {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .user-role {
+      font-size: 10px;
+      color: var(--text-3);
+      white-space: nowrap;
+    }
+
     .spinner {
       display: inline-block;
       width: 16px;
@@ -478,6 +530,7 @@
       flex-direction: column;
       gap: 28px;
       padding: 28px var(--content-pad) 16px;
+      overflow-y: auto;
     }
 
     .overview {
@@ -565,7 +618,7 @@
        ===================================================================== */
     .tasks-section {
       flex: 1 1 auto;
-      min-height: 0;
+      min-height: 300px;
       display: flex;
       flex-direction: column;
       gap: 14px;
@@ -1346,9 +1399,9 @@
     .log-level { font-size: 10px; line-height: 20px; font-weight: 600; letter-spacing: 0.06em; white-space: nowrap; color: var(--terminal-text-2); }
     .log-message { min-width: 0; color: var(--terminal-text-2); overflow-wrap: anywhere; white-space: pre-wrap; }
 
-    .log-line.level-ERROR .log-level, .log-line.level-ERROR .log-message { color: var(--danger); }
-    .log-line.level-WARN .log-level { color: var(--warn); }
-    .log-line.level-WARN .log-message { color: var(--warn); }
+    .log-line.level-ERROR .log-level, .log-line.level-ERROR .log-message { color: var(--terminal-danger); }
+    .log-line.level-WARN .log-level { color: var(--terminal-warn); }
+    .log-line.level-WARN .log-message { color: var(--terminal-warn); }
     .log-line.level-INFO .log-level { color: var(--terminal-accent); }
     .log-line.level-INFO .log-message { color: var(--terminal-text); }
     .log-line.level-DEBUG .log-level, .log-line.level-TRACE .log-level { color: var(--terminal-text-3); }
@@ -1675,6 +1728,7 @@
     .dialog-footer {
       flex: none;
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
@@ -1684,6 +1738,7 @@
 
     .footer-actions {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 6px;
       margin-left: auto;
@@ -1940,12 +1995,12 @@
     }
 
     #confirmAccept {
-      background: var(--danger);
+      background: var(--danger-fill);
       color: #ffffff;
     }
 
     #confirmAccept:hover:not(:disabled) {
-      background: color-mix(in srgb, var(--danger) 88%, #000000);
+      background: color-mix(in srgb, var(--danger-fill) 88%, #000000);
     }
 
     /* =====================================================================
@@ -2155,13 +2210,17 @@
 
     @media (max-width: 1100px) {
       .overview { grid-template-columns: 1fr; gap: 16px; align-items: start; }
-      .system-chip { display: none; }
+      .system-chip { padding: 0 10px; }
+      .system-chip > span:not(.live-dot) { display: none; }
+      .user-role { display: none; }
     }
 
     @media (max-width: 980px) {
       :root { --log-height: 246px; }
       .brand-subtitle { display: none; }
       .top-actions { gap: 4px; }
+      .user-copy { display: none; }
+      .user-chip { max-width: none; padding: 0 4px; }
     }
 
     @media (max-width: 760px) {
@@ -2176,7 +2235,7 @@
       .overview-sub { white-space: normal; }
       .task-grid { grid-template-columns: 1fr; overflow: visible; }
       .section-heading { align-items: flex-start; flex-direction: column; gap: 10px; }
-      .section-tools { width: 100%; justify-content: space-between; }
+      .section-tools { width: 100%; justify-content: space-between; flex-wrap: wrap; }
       .log-dock { height: 280px; flex-basis: 280px; }
       .log-dock.is-collapsed { height: 48px; flex-basis: 48px; }
       .form-grid { grid-template-columns: 1fr; }
@@ -2189,6 +2248,11 @@
       .dialog-footer { padding: 12px 20px 18px; }
     }
 
+    @media (max-height: 700px) and (min-width: 761px) {
+      :root { --log-height: 170px; }
+      .log-dock.is-collapsed { height: 44px; flex-basis: 44px; }
+    }
+
     @media (max-height: 850px) and (min-width: 761px) {
       :root { --log-height: 236px; }
       .workspace { gap: 18px; padding-top: 20px; }
@@ -2199,6 +2263,65 @@
       .task-grid { grid-auto-rows: minmax(324px, auto); }
       .task-card { min-height: 324px; padding: 18px; gap: 12px; }
     }
+
+    /* =====================================================================
+       Localisation helpers, right-to-left layout, role visibility
+       ===================================================================== */
+    html.i18n-pending body { visibility: hidden; }
+    [hidden] { display: none !important; }
+    .log-body, .mono, code, .version-value { direction: ltr; unicode-bidi: isolate; }
+    .log-body { text-align: left; }
+    .log-divider {
+      margin: 6px 0;
+      color: var(--terminal-text-3);
+      font-size: 11px;
+      text-align: center;
+    }
+    .card-error.is-warning { color: var(--warn); background: var(--warn-soft); }
+
+    .lang-menu { position: relative; }
+    .lang-menu > summary { list-style: none; cursor: pointer; }
+    .lang-menu > summary::-webkit-details-marker { display: none; }
+    .lang-menu[open] > summary { background: var(--surface-2); color: var(--text); }
+    .lang-menu-list {
+      position: absolute;
+      top: calc(100% + 8px);
+      inset-inline-end: 0;
+      min-width: 168px;
+      padding: 6px;
+      border-radius: 14px;
+      background: var(--surface);
+      border: 1px solid var(--hairline);
+      box-shadow: var(--shadow-float);
+      z-index: 40;
+    }
+    .lang-menu-list a {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 10px;
+      border-radius: 9px;
+      color: var(--text);
+      font-size: 13px;
+      text-decoration: none;
+    }
+    .lang-menu-list a:hover { background: var(--surface-2); text-decoration: none; }
+    .lang-menu-list a[aria-current="true"] { font-weight: 600; color: var(--accent); }
+    .lang-name-native { direction: ltr; unicode-bidi: isolate; }
+
+    [dir="rtl"] .footer-actions { margin-left: 0; margin-right: auto; }
+    [dir="rtl"] .pipeline-step::before { left: -3px; right: 9px; }
+    [dir="rtl"] .process-step:not(:last-child)::before { left: auto; right: 12px; }
+    [dir="rtl"] .field-select { padding-right: 14px; padding-left: 38px; background-position: 19px 19px, 14px 19px; }
+    [dir="rtl"] .batch-task-list { padding-right: 0; padding-left: 4px; }
+    [dir="rtl"] .version-arrow { transform: scaleX(-1); }
+    [dir="rtl"] .switch input:checked + .switch-track::after { transform: translateX(-20px); }
+    [dir="rtl"] .snackbar { left: auto; right: 50%; transform: translate(50%, 14px); }
+    [dir="rtl"] .snackbar.is-visible { transform: translate(50%, 0); }
+    [dir="rtl"] .version-value, [dir="rtl"] .mono { text-align: right; }
+    [dir="rtl"] .log-body { text-align: left; }
+    [dir="rtl"] .type-emblem, [dir="rtl"] .metric-value { letter-spacing: 0; }
 
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after {
@@ -2215,6 +2338,8 @@
     <symbol id="i-logo" viewBox="0 0 24 24"><path d="M12 2 3 7v10l9 5 9-5V7l-9-5Zm0 2.3 6.9 3.83L12 12.02 5.1 8.13 12 4.3Zm-7 5.83 6 3.33v6.7l-6-3.34v-6.69Zm14 0v6.69l-6 3.34v-6.7l6-3.33Z"/></symbol>
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M17.65 6.35A7.96 7.96 0 0 0 12 4a8 8 0 1 0 7.73 10h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35Z"/></symbol>
     <symbol id="i-settings" viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.07-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.61-.22l-2.39.96a7.1 7.1 0 0 0-1.62-.94l-.36-2.54a.5.5 0 0 0-.5-.42h-3.84a.5.5 0 0 0-.5.42l-.36 2.54c-.58.24-1.12.55-1.62.94l-2.39-.96a.5.5 0 0 0-.61.22L2.74 8.84a.5.5 0 0 0 .12.64l2.03 1.58c-.05.31-.07.63-.07.94s.02.63.07.94l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32c.14.24.43.34.68.22l2.39-.96c.5.39 1.04.7 1.62.94l.36 2.54c.04.24.25.42.5.42h3.84c.25 0 .46-.18.5-.42l.36-2.54a7.1 7.1 0 0 0 1.62-.94l2.39.96c.25.12.54.02.68-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58ZM12 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7Z"/></symbol>
+    <symbol id="i-logout" viewBox="0 0 24 24"><path d="M17 7l-1.41 1.41L18.17 11H8v2h10.17l-2.58 2.58L17 17l5-5-5-5ZM4 5h8v2H6v10h6v2H4V5Z"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm7.93 9h-3.02a15.7 15.7 0 0 0-1.2-5.13A8.03 8.03 0 0 1 19.93 11ZM12 4.04c.86 1.16 1.65 3.06 1.9 5.96h-3.8c.25-2.9 1.04-4.8 1.9-5.96ZM4.07 13h3.02c.14 1.86.55 3.6 1.2 5.13A8.03 8.03 0 0 1 4.07 13Zm3.02-2H4.07a8.03 8.03 0 0 1 4.22-5.13A15.7 15.7 0 0 0 7.09 11ZM12 19.96c-.86-1.16-1.65-3.06-1.9-5.96h3.8c-.25 2.9-1.04 4.8-1.9 5.96ZM14.1 13H9.9a17.6 17.6 0 0 1 0-2h4.2a17.6 17.6 0 0 1 0 2Zm.61 5.13c.65-1.53 1.06-3.27 1.2-5.13h3.02a8.03 8.03 0 0 1-4.22 5.13Z"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2Z"/></symbol>
     <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m7.41 8.59 4.59 4.58 4.59-4.58L18 10l-6 6-6-6 1.41-1.41Z"/></symbol>
     <symbol id="i-chevron-up" viewBox="0 0 24 24"><path d="m7.41 15.41 4.59-4.58 4.59 4.58L18 14l-6-6-6 6 1.41 1.41Z"/></symbol>
@@ -2246,88 +2371,111 @@
         <div class="brand-mark" aria-hidden="true"><svg class="icon"><use href="#i-logo"></use></svg></div>
         <div class="brand-copy">
           <div class="brand-title">MCSM-Auto-Deployer</div>
-          <div class="brand-subtitle">自动部署控制台</div>
+          <div class="brand-subtitle" data-i18n="nav.subtitle">Deployment console</div>
         </div>
       </div>
       <div class="top-actions">
-        <button type="button" class="system-chip" id="systemChip" title="查看设置">
+        <button type="button" class="system-chip" id="systemChip" data-i18n-title="nav.system.title" title="Open settings">
           <span class="live-dot" aria-hidden="true"></span>
-          <span id="systemChipLabel">正在连接</span>
+          <span id="systemChipLabel" data-i18n="nav.connecting">Connecting</span>
         </button>
-        <button type="button" class="btn btn-secondary top-batch" id="batchButton">
+        <button type="button" class="btn btn-secondary top-batch" id="batchButton" data-requires="write" data-i18n-aria-label="nav.batch" aria-label="Batch deploy">
           <span class="btn-icon" aria-hidden="true"><svg class="icon icon-sm"><use href="#i-layers"></use></svg></span>
-          <span class="btn-label">批量部署</span>
+          <span class="btn-label" data-i18n="nav.batch">Batch deploy</span>
           <span class="spinner btn-spinner" aria-hidden="true"></span>
         </button>
-        <button type="button" class="btn btn-primary top-check" id="checkAllButton">
+        <button type="button" class="btn btn-primary top-check" id="checkAllButton" data-requires="write" data-i18n-aria-label="nav.checkAll" aria-label="Check now">
           <span class="btn-icon" aria-hidden="true"><svg class="icon icon-sm"><use href="#i-refresh"></use></svg></span>
-          <span class="btn-label">立即检查</span>
+          <span class="btn-label" data-i18n="nav.checkAll">Check now</span>
           <span class="spinner btn-spinner" aria-hidden="true"></span>
         </button>
-        <button type="button" class="icon-btn" id="settingsButton" aria-label="打开设置" title="设置">
+        <div class="user-chip" id="userChip" data-i18n-title="nav.account.title" title="Signed-in account">
+          <span class="user-avatar" id="userAvatar" aria-hidden="true">…</span>
+          <span class="user-copy">
+            <span class="user-name" id="userName" data-i18n="nav.loadingUser">Loading account…</span>
+            <span class="user-role" id="userRole"></span>
+          </span>
+        </div>
+        <button type="button" class="icon-btn" id="logoutButton" data-i18n-aria-label="nav.logout.aria" aria-label="Sign out" data-i18n-title="nav.logout.title" title="Sign out">
+          <svg class="icon"><use href="#i-logout"></use></svg>
+        </button>
+        <button type="button" class="icon-btn" id="settingsButton" data-requires="configure" data-i18n-aria-label="nav.settings.aria" aria-label="Open settings" data-i18n-title="nav.settings.title" title="Settings">
           <svg class="icon"><use href="#i-settings"></use></svg>
         </button>
+        <details class="lang-menu" id="langMenu">
+          <summary class="icon-btn" id="langMenuSummary" data-i18n-aria-label="language.select" aria-label="Change language" data-i18n-title="language.select" title="Change language">
+            <svg class="icon"><use href="#i-globe"></use></svg>
+          </summary>
+          <div class="lang-menu-list" role="menu" aria-labelledby="langMenuSummary">
+            <a role="menuitem" href="/language?lang=en" hreflang="en" lang="en"><span class="lang-name-native">English</span></a>
+            <a role="menuitem" href="/language?lang=zh" hreflang="zh" lang="zh"><span class="lang-name-native">简体中文</span></a>
+            <a role="menuitem" href="/language?lang=fr" hreflang="fr" lang="fr"><span class="lang-name-native">Français</span></a>
+            <a role="menuitem" href="/language?lang=es" hreflang="es" lang="es"><span class="lang-name-native">Español</span></a>
+            <a role="menuitem" href="/language?lang=ru" hreflang="ru" lang="ru"><span class="lang-name-native">Русский</span></a>
+            <a role="menuitem" href="/language?lang=ar" hreflang="ar" lang="ar"><span class="lang-name-native">العربية</span></a>
+          </div>
+        </details>
       </div>
     </header>
 
     <main class="workspace">
-      <section class="overview" aria-label="系统概览">
+      <section class="overview" data-i18n-aria-label="overview.title" aria-label="Overview">
         <div class="overview-copy">
-          <h1 class="overview-title">部署总览</h1>
-          <p class="overview-sub" id="overviewSub">正在与调度引擎建立连接…</p>
+          <h1 class="overview-title" data-i18n="overview.title">Overview</h1>
+          <p class="overview-sub" id="overviewSub" data-i18n="overview.connecting">Connecting to the scheduler…</p>
         </div>
         <div class="metrics">
           <div class="metric">
             <div class="metric-copy">
               <span class="metric-value" id="metricUpdates">—</span>
-              <span class="metric-label">可更新通道</span>
+              <span class="metric-label" data-i18n="overview.metric.updates">Channels with updates</span>
             </div>
           </div>
           <div class="metric">
             <div class="metric-copy">
               <span class="metric-value" id="metricBusy">—</span>
-              <span class="metric-label">正在执行</span>
+              <span class="metric-label" data-i18n="overview.metric.busy">Running</span>
             </div>
           </div>
           <div class="metric">
             <div class="metric-copy">
               <span class="metric-value mono" id="metricQuota">—</span>
-              <span class="metric-label" id="metricQuotaLabel">GitHub 剩余额度</span>
+              <span class="metric-label" id="metricQuotaLabel" data-i18n="overview.metric.quota">GitHub quota left</span>
             </div>
           </div>
           <div class="metric">
             <div class="metric-copy">
               <span class="metric-value mono" id="metricNext">—</span>
-              <span class="metric-label">下次自动检查</span>
+              <span class="metric-label" data-i18n="overview.metric.next">Next automatic check</span>
             </div>
           </div>
         </div>
       </section>
 
-      <section class="tasks-section" aria-label="自动部署任务">
+      <section class="tasks-section" data-i18n-aria-label="tasks.aria" aria-label="Automatic deployment tasks">
         <div class="section-heading">
           <div class="section-title-wrap">
-            <h2 class="section-title">更新通道</h2>
+            <h2 class="section-title" data-i18n="tasks.title">Update channels</h2>
             <span class="count-badge" id="taskCountBadge">0</span>
-            <button type="button" class="restart-chip" id="restartBadge" style="display:none" title="查看统一重启计划">
+            <button type="button" class="restart-chip" id="restartBadge" style="display:none" data-i18n-title="tasks.restartBadge.title" title="View scheduled restarts">
               <svg class="icon icon-sm" aria-hidden="true"><use href="#i-clock"></use></svg>
-              <span id="restartBadgeText">0 个待重启</span>
+              <span id="restartBadgeText"></span>
             </button>
           </div>
           <div class="section-tools">
-            <div class="filters" role="group" aria-label="筛选任务">
-              <button type="button" class="filter-chip" data-filter="all" aria-pressed="true">全部</button>
-              <button type="button" class="filter-chip" data-filter="updates" aria-pressed="false">有更新</button>
-              <button type="button" class="filter-chip" data-filter="busy" aria-pressed="false">执行中</button>
-              <button type="button" class="filter-chip" data-filter="error" aria-pressed="false">异常</button>
+            <div class="filters" role="group" data-i18n-aria-label="tasks.filter.aria" aria-label="Filter tasks">
+              <button type="button" class="filter-chip" data-filter="all" aria-pressed="true" data-i18n="tasks.filter.all">All</button>
+              <button type="button" class="filter-chip" data-filter="updates" aria-pressed="false" data-i18n="tasks.filter.updates">Updates</button>
+              <button type="button" class="filter-chip" data-filter="busy" aria-pressed="false" data-i18n="tasks.filter.busy">Running</button>
+              <button type="button" class="filter-chip" data-filter="error" aria-pressed="false" data-i18n="tasks.filter.error">Failed</button>
             </div>
-            <button type="button" class="btn btn-secondary" id="addTaskButton">
+            <button type="button" class="btn btn-secondary" id="addTaskButton" data-requires="configure">
               <span class="btn-icon" aria-hidden="true"><svg class="icon icon-sm"><use href="#i-plus"></use></svg></span>
-              <span>新建任务</span>
+              <span data-i18n="tasks.add">New task</span>
             </button>
           </div>
         </div>
-        <div class="task-grid" id="taskGrid" aria-live="polite" aria-busy="true">
+        <div class="task-grid" id="taskGrid" aria-busy="true">
           <div class="skeleton-card"><div class="skeleton-line" style="width:42%;height:20px"></div><div class="skeleton-line" style="width:68%"></div><div class="skeleton-line" style="width:100%;height:62px"></div><div class="skeleton-line" style="width:84%"></div><div class="skeleton-line" style="width:58%;margin-top:auto"></div></div>
           <div class="skeleton-card"><div class="skeleton-line" style="width:50%;height:20px"></div><div class="skeleton-line" style="width:60%"></div><div class="skeleton-line" style="width:100%;height:62px"></div><div class="skeleton-line" style="width:74%"></div><div class="skeleton-line" style="width:48%;margin-top:auto"></div></div>
           <div class="skeleton-card"><div class="skeleton-line" style="width:38%;height:20px"></div><div class="skeleton-line" style="width:66%"></div><div class="skeleton-line" style="width:100%;height:62px"></div><div class="skeleton-line" style="width:80%"></div><div class="skeleton-line" style="width:54%;margin-top:auto"></div></div>
@@ -2335,31 +2483,31 @@
       </section>
     </main>
 
-    <section class="log-dock" id="logDock" aria-label="实时日志">
+    <section class="log-dock" id="logDock" data-i18n-aria-label="logs.title" aria-label="Live log">
       <div class="log-header">
         <div class="log-title">
           <svg class="icon" aria-hidden="true"><use href="#i-terminal"></use></svg>
-          <span class="log-title-text">实时日志</span>
-          <span class="log-live" id="logLive">LIVE</span>
-          <span class="log-count" id="logCount">0 行</span>
+          <span class="log-title-text" data-i18n="logs.title">Live log</span>
+          <span class="log-live" id="logLive" aria-live="polite">LIVE</span>
+          <span class="log-count" id="logCount"></span>
         </div>
         <div class="log-actions">
-          <button type="button" class="btn btn-ghost btn-sm" id="clearLogsButton">清空</button>
-          <button type="button" class="icon-btn" id="toggleLogsButton" aria-label="折叠日志面板" title="折叠 / 展开">
+          <button type="button" class="btn btn-ghost btn-sm" id="clearLogsButton" data-i18n="logs.clear">Clear</button>
+          <button type="button" class="icon-btn" id="toggleLogsButton" data-i18n-aria-label="logs.collapse.aria" aria-label="Collapse log panel" data-i18n-title="logs.toggle.title" title="Collapse / expand">
             <svg class="icon" id="logToggleIcon"><use href="#i-chevron-down"></use></svg>
           </button>
         </div>
       </div>
-      <div class="log-body" id="logBody" tabindex="0" aria-label="SSE 日志输出">
-        <div class="log-empty" id="logEmpty"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-terminal"></use></svg>等待后台日志事件…</div>
+      <div class="log-body" id="logBody" tabindex="0" data-i18n-aria-label="logs.output.aria" aria-label="Log output">
+        <div class="log-empty" id="logEmpty"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-terminal"></use></svg><span data-i18n="logs.empty">Waiting for log events…</span></div>
       </div>
     </section>
   </div>
 
   <div class="snackbar" id="snackbar" role="status" aria-live="polite" aria-atomic="true">
     <span class="snackbar-text" id="snackbarText"></span>
-    <button type="button" class="snackbar-action" id="snackbarAction">查看日志</button>
-    <button type="button" class="snackbar-close" id="snackbarClose" aria-label="关闭提示">
+    <button type="button" class="snackbar-action" id="snackbarAction" data-i18n="common.viewLogs">View logs</button>
+    <button type="button" class="snackbar-close" id="snackbarClose" data-i18n-aria-label="logs.closeHint" aria-label="Dismiss">
       <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
     </button>
   </div>
@@ -2368,10 +2516,10 @@
     <form class="dialog-form" id="taskForm" novalidate>
       <div class="dialog-header">
         <div>
-          <h2 class="dialog-title" id="taskDialogTitle">新增更新任务</h2>
-          <p class="dialog-subtitle">从 GitHub、Modrinth、CurseForge 或 Spigot 同步资产至 MCSManager 实例。</p>
+          <h2 class="dialog-title" id="taskDialogTitle" data-i18n="task.new">New update task</h2>
+          <p class="dialog-subtitle" data-i18n="task.subtitle">Sync artifacts from GitHub, Modrinth, CurseForge or Spigot to an MCSManager instance.</p>
         </div>
-        <button type="button" class="icon-btn" data-close-dialog="taskDialog" aria-label="关闭对话框">
+        <button type="button" class="icon-btn" data-close-dialog="taskDialog" data-i18n-aria-label="task.closeDialog" aria-label="Close dialog">
           <svg class="icon"><use href="#i-close"></use></svg>
         </button>
       </div>
@@ -2383,131 +2531,131 @@
 
         <div class="form-grid">
           <div class="field span-2" id="field-task-name">
-            <label class="field-label" for="taskName">任务名称</label>
-            <input class="field-input" id="taskName" name="name" autocomplete="off" placeholder="例如：Lophine 服务端核心">
-            <span class="field-error">请填写任务名称</span>
+            <label class="field-label" for="taskName" data-i18n="task.name">Task name</label>
+            <input class="field-input" id="taskName" name="name" autocomplete="off" data-i18n-placeholder="task.name.placeholder" placeholder="e.g. Lophine server core">
+            <span class="field-error" data-i18n="task.name.error">Enter a task name</span>
           </div>
 
           <div class="field span-2">
-            <span class="field-label">任务类型</span>
-            <div class="segmented" role="radiogroup" aria-label="任务类型">
+            <span class="field-label" data-i18n="task.category">Task type</span>
+            <div class="segmented" role="radiogroup" data-i18n-aria-label="task.category" aria-label="Task type">
               <input type="radio" id="cat-auto" name="taskCategory" value="auto" checked>
-              <label for="cat-auto"><svg class="icon" aria-hidden="true"><use href="#i-bolt"></use></svg>自动识别</label>
+              <label for="cat-auto"><svg class="icon" aria-hidden="true"><use href="#i-bolt"></use></svg><span data-i18n="task.category.auto">Auto</span></label>
               <input type="radio" id="cat-core" name="taskCategory" value="core">
-              <label for="cat-core"><svg class="icon" aria-hidden="true"><use href="#i-server"></use></svg>核心</label>
+              <label for="cat-core"><svg class="icon" aria-hidden="true"><use href="#i-server"></use></svg><span data-i18n="task.category.core">Core</span></label>
               <input type="radio" id="cat-plugin" name="taskCategory" value="plugin">
-              <label for="cat-plugin"><svg class="icon" aria-hidden="true"><use href="#i-plug"></use></svg>插件</label>
+              <label for="cat-plugin"><svg class="icon" aria-hidden="true"><use href="#i-plug"></use></svg><span data-i18n="task.category.plugin">Plugin</span></label>
               <input type="radio" id="cat-mod" name="taskCategory" value="mod">
-              <label for="cat-mod"><svg class="icon" aria-hidden="true"><use href="#i-layers"></use></svg>模组</label>
+              <label for="cat-mod"><svg class="icon" aria-hidden="true"><use href="#i-layers"></use></svg><span data-i18n="task.category.mod">Mod</span></label>
               <input type="radio" id="cat-other" name="taskCategory" value="other">
-              <label for="cat-other"><svg class="icon" aria-hidden="true"><use href="#i-box"></use></svg>其他</label>
+              <label for="cat-other"><svg class="icon" aria-hidden="true"><use href="#i-box"></use></svg><span data-i18n="task.category.other">Other</span></label>
             </div>
           </div>
 
           <div class="field" id="field-task-source-type">
-            <label class="field-label" for="taskSourceType">来源平台</label>
+            <label class="field-label" for="taskSourceType" data-i18n="task.sourceType">Source</label>
             <select class="field-select" id="taskSourceType">
               <option value="github">GitHub Releases</option>
               <option value="modrinth">Modrinth</option>
               <option value="curseforge">CurseForge</option>
-              <option value="spigot">SpigotMC（Spiget）</option>
+              <option value="spigot" data-i18n="task.sourceType.option.spigot">SpigotMC (Spiget)</option>
             </select>
-            <span class="field-hint">每个任务可使用不同的来源平台</span>
+            <span class="field-hint" data-i18n="task.sourceType.hint">Each task may use a different source</span>
           </div>
 
           <div class="field" id="field-task-repo">
-            <label class="field-label" for="taskRepo" id="taskSourceLabel">GitHub 仓库</label>
-            <input class="field-input" id="taskRepo" name="source" autocomplete="off" placeholder="owner/repository">
-            <span class="field-hint" id="taskSourceHint">例如 EssentialsX/Essentials</span>
-            <span class="field-error" id="taskSourceError">请输入有效的来源标识</span>
+            <label class="field-label" for="taskRepo" id="taskSourceLabel" data-i18n="task.source.github">GitHub repository</label>
+            <input class="field-input" id="taskRepo" name="source" autocomplete="off" data-i18n-placeholder="task.source.github.placeholder" placeholder="owner/repository">
+            <span class="field-hint" id="taskSourceHint" data-i18n="task.source.github.hint">e.g. EssentialsX/Essentials</span>
+            <span class="field-error" id="taskSourceError" data-i18n="task.source.error.github">Enter the repository as owner/repository</span>
           </div>
 
           <div class="field span-2" id="field-task-platform-filters">
             <div class="form-grid" style="gap:16px">
               <div class="field">
-                <label class="field-label" for="taskGameVersions">Minecraft 版本筛选</label>
+                <label class="field-label" for="taskGameVersions" data-i18n="task.gameVersions">Minecraft versions</label>
                 <input class="field-input mono" id="taskGameVersions" autocomplete="off" placeholder="1.21.1, 1.20.1">
-                <span class="field-hint">逗号分隔；留空表示不筛选（Modrinth / CurseForge）</span>
+                <span class="field-hint" data-i18n="task.filter.hint">Comma separated; empty means no filter (Modrinth / CurseForge)</span>
               </div>
               <div class="field">
-                <label class="field-label" for="taskLoaders">加载器筛选</label>
+                <label class="field-label" for="taskLoaders" data-i18n="task.loaders">Loaders</label>
                 <input class="field-input mono" id="taskLoaders" autocomplete="off" placeholder="fabric, forge, neoforge">
-                <span class="field-hint">逗号分隔；留空表示不筛选（Modrinth / CurseForge）</span>
+                <span class="field-hint" data-i18n="task.filter.hint">Comma separated; empty means no filter (Modrinth / CurseForge)</span>
               </div>
             </div>
           </div>
 
           <div class="field span-2" id="field-task-regex">
-            <label class="field-label" for="taskRegex">资产文件名正则</label>
+            <label class="field-label" for="taskRegex" data-i18n="task.regex">Asset file name pattern</label>
             <input class="field-input mono" id="taskRegex" name="regex" autocomplete="off" placeholder="^artifact-.*\.jar$">
-            <span class="field-hint">GitHub 必填；Modrinth / CurseForge 可选，留空匹配任意文件；Spigot 忽略</span>
-            <span class="field-error">正则表达式无效</span>
+            <span class="field-hint" data-i18n="task.regex.hint">Required for GitHub; optional for Modrinth / CurseForge (empty matches any file); ignored for Spigot</span>
+            <span class="field-error" id="taskRegexError" data-i18n="task.regex.error">Invalid regular expression</span>
           </div>
 
           <div class="field" id="field-task-daemon">
             <label class="field-label" for="taskDaemon">MCSM Daemon ID</label>
             <input class="field-input mono" id="taskDaemon" name="daemon" autocomplete="off" placeholder="daemon UUID">
-            <span class="field-error">请填写 Daemon ID</span>
+            <span class="field-error" data-i18n="task.daemon.error">Enter the daemon ID</span>
           </div>
 
           <div class="field" id="field-task-instance">
-            <label class="field-label" for="taskInstance">实例 UUID</label>
+            <label class="field-label" for="taskInstance" data-i18n="task.instance">Instance UUID</label>
             <input class="field-input mono" id="taskInstance" name="instance" autocomplete="off" placeholder="instance UUID">
-            <span class="field-error">请填写实例 UUID</span>
+            <span class="field-error" data-i18n="task.instance.error">Enter the instance UUID</span>
           </div>
 
           <div class="field span-2" id="field-task-target">
-            <label class="field-label" for="taskTarget">实例内目标路径</label>
-            <input class="field-input mono" id="taskTarget" name="target" autocomplete="off" placeholder="/plugins/ 或 /server.jar">
-            <span class="field-hint">以 / 结尾表示目录；文件目标会在上传后自动重命名。例如 /plugins/、/mods/、/server.jar</span>
-            <span class="field-error">请填写有效的绝对路径</span>
+            <label class="field-label" for="taskTarget" data-i18n="task.target">Target path inside the instance</label>
+            <input class="field-input mono" id="taskTarget" name="target" autocomplete="off" data-i18n-placeholder="task.target.placeholder" placeholder="/plugins/ or /server.jar">
+            <span class="field-hint" data-i18n="task.target.hint">A trailing / means a directory; a file target is renamed after the upload. e.g. /plugins/, /mods/, /server.jar</span>
+            <span class="field-error" data-i18n="task.target.error">Enter a valid absolute path</span>
           </div>
         </div>
 
         <div class="form-grid">
           <div class="switch-row">
             <div class="switch-copy">
-              <span class="switch-title">部署后重启实例</span>
-              <span class="switch-hint">文件上传成功后调用 MCSM 重启 API</span>
+              <span class="switch-title" id="taskRestartLabel" data-i18n="task.restart">Restart the instance after deployment</span>
+              <span class="switch-hint" data-i18n="task.restart.hint">Calls the MCSM restart API once the upload succeeded</span>
             </div>
             <label class="switch">
-              <input type="checkbox" id="taskRestart" checked>
+              <input type="checkbox" id="taskRestart" aria-labelledby="taskRestartLabel" checked>
               <span class="switch-track"></span>
             </label>
           </div>
           <div class="switch-row" id="taskPrereleaseRow">
             <div class="switch-copy">
-              <span class="switch-title">包含预发布版本</span>
-              <span class="switch-hint">允许匹配 prerelease Release</span>
+              <span class="switch-title" id="taskPrereleaseLabel" data-i18n="task.prerelease">Include pre-releases</span>
+              <span class="switch-hint" data-i18n="task.prerelease.hint">Also matches pre-release releases</span>
             </div>
             <label class="switch">
-              <input type="checkbox" id="taskPrerelease">
+              <input type="checkbox" id="taskPrerelease" aria-labelledby="taskPrereleaseLabel">
               <span class="switch-track"></span>
             </label>
           </div>
           <div class="switch-row span-2">
             <div class="switch-copy">
-              <span class="switch-title">上传新版前清理旧文件</span>
-              <span class="switch-hint">仅目录目标生效。会删除目标目录中匹配的旧文件，再上传新版</span>
+              <span class="switch-title" id="taskCleanupLabel" data-i18n="task.cleanup">Clean up old files before uploading</span>
+              <span class="switch-hint" data-i18n="task.cleanup.hint">Directory targets only. Deletes the old files matching the pattern below, then uploads the new version</span>
             </div>
             <label class="switch">
-              <input type="checkbox" id="taskCleanupOld">
+              <input type="checkbox" id="taskCleanupOld" aria-labelledby="taskCleanupLabel">
               <span class="switch-track"></span>
             </label>
           </div>
           <div class="field span-2" id="field-task-cleanup-regex">
-            <label class="field-label" for="taskCleanupRegex">旧文件清理正则（可选）</label>
+            <label class="field-label" for="taskCleanupRegex" data-i18n="task.cleanupRegex">Old file pattern (optional)</label>
             <input class="field-input mono" id="taskCleanupRegex" autocomplete="off" placeholder="^EssentialsX-.*\.jar$">
-            <span class="field-hint">建议填写。用于匹配服务器上已重命名的旧文件；留空则仅清理本地记录的上次部署路径</span>
-            <span class="field-error">清理正则表达式无效</span>
+            <span class="field-hint" data-i18n="task.cleanupRegex.hint">Deletes every file in the target directory that matches, except the new one. Leave empty to only remove the file this tool deployed last time</span>
+            <span class="field-error" data-i18n="task.cleanupRegex.error">Invalid clean-up regular expression</span>
           </div>
           <div class="switch-row span-2">
             <div class="switch-copy">
-              <span class="switch-title">启用此通道</span>
-              <span class="switch-hint">关闭后不参与自动轮询和手动检查</span>
+              <span class="switch-title" id="taskEnabledLabel" data-i18n="task.enabled">Enable this channel</span>
+              <span class="switch-hint" data-i18n="task.enabled.hint">Disabled channels are skipped by polling and manual checks</span>
             </div>
             <label class="switch">
-              <input type="checkbox" id="taskEnabled" checked>
+              <input type="checkbox" id="taskEnabled" aria-labelledby="taskEnabledLabel" checked>
               <span class="switch-track"></span>
             </label>
           </div>
@@ -2516,13 +2664,13 @@
 
       <div class="dialog-footer">
         <button type="button" class="btn btn-ghost is-danger" id="taskDeleteButton" style="display:none">
-          <svg class="icon icon-sm" aria-hidden="true"><use href="#i-trash"></use></svg>删除任务
+          <svg class="icon icon-sm" aria-hidden="true"><use href="#i-trash"></use></svg><span data-i18n="task.delete">Delete task</span>
         </button>
         <div class="footer-actions">
-          <button type="button" class="btn btn-ghost" data-close-dialog="taskDialog">取消</button>
+          <button type="button" class="btn btn-ghost" data-close-dialog="taskDialog" data-i18n="common.cancel">Cancel</button>
           <button type="submit" class="btn btn-primary" id="taskSubmitButton">
             <span class="btn-icon" aria-hidden="true"><svg class="icon icon-sm"><use href="#i-check"></use></svg></span>
-            <span>保存任务</span>
+            <span data-i18n="task.submit">Save task</span>
             <span class="spinner btn-spinner" aria-hidden="true"></span>
           </button>
         </div>
@@ -2533,27 +2681,27 @@
   <dialog class="sheet" id="processDialog" aria-labelledby="processDialogTitle">
     <div class="dialog-header">
       <div>
-        <h2 class="dialog-title" id="processDialogTitle">部署过程</h2>
-        <p class="dialog-subtitle" id="processSubtitle">查看当前任务的内部执行步骤与 MCSM API 重试记录。</p>
+        <h2 class="dialog-title" id="processDialogTitle" data-i18n="process.title">Deployment process</h2>
+        <p class="dialog-subtitle" data-i18n="process.subtitle">Internal steps of the current task, including MCSM API retries.</p>
       </div>
-      <button type="button" class="icon-btn" data-close-dialog="processDialog" aria-label="关闭部署过程">
+      <button type="button" class="icon-btn" data-close-dialog="processDialog" data-i18n-aria-label="process.aria" aria-label="Close deployment process">
         <svg class="icon"><use href="#i-close"></use></svg>
       </button>
     </div>
     <div class="dialog-body">
       <div class="process-current" id="processCurrent">
         <div class="process-current-head">
-          <span class="process-current-label">当前动作</span>
-          <span class="type-chip type-other" id="processRetryChip" style="display:none">0 次重试</span>
+          <span class="process-current-label" data-i18n="process.current">Current step</span>
+          <span class="type-chip type-other" id="processRetryChip" style="display:none"></span>
         </div>
-        <p class="process-current-text" id="processCurrentText">尚未开始部署</p>
+        <p class="process-current-text" id="processCurrentText" data-i18n="process.notStarted">No deployment yet</p>
       </div>
       <div class="process-meta" id="processMeta"></div>
       <ol class="process-timeline" id="processTimeline"></ol>
     </div>
     <div class="dialog-footer">
       <div class="footer-actions">
-        <button type="button" class="btn btn-ghost" data-close-dialog="processDialog">关闭</button>
+        <button type="button" class="btn btn-ghost" data-close-dialog="processDialog" data-i18n="common.close">Close</button>
       </div>
     </div>
   </dialog>
@@ -2562,10 +2710,10 @@
     <form class="dialog-form" id="batchForm" novalidate>
       <div class="dialog-header">
         <div>
-          <h2 class="dialog-title" id="batchDialogTitle">批量部署与统一重启</h2>
-          <p class="dialog-subtitle">连续更新多个任务，全部完成后按指定时间统一重启实例。</p>
+          <h2 class="dialog-title" id="batchDialogTitle" data-i18n="batch.title">Batch deployment and unified restart</h2>
+          <p class="dialog-subtitle" data-i18n="batch.subtitle">Update several tasks in a row and restart the instances once, at the time you choose.</p>
         </div>
-        <button type="button" class="icon-btn" data-close-dialog="batchDialog" aria-label="关闭批量部署">
+        <button type="button" class="icon-btn" data-close-dialog="batchDialog" data-i18n-aria-label="batch.aria" aria-label="Close batch deployment">
           <svg class="icon"><use href="#i-close"></use></svg>
         </button>
       </div>
@@ -2575,49 +2723,49 @@
           <span id="batchFormErrorText"></span>
         </div>
 
-        <div class="dialog-section-title">已登记的统一重启</div>
+        <div class="dialog-section-title" data-i18n="batch.scheduled">Scheduled restarts</div>
         <div class="scheduled-list" id="restartList">
-          <div class="scheduled-empty">暂无待执行的重启计划</div>
+          <div class="scheduled-empty" data-i18n="batch.emptyRestarts">No restart scheduled</div>
         </div>
 
-        <div class="dialog-section-title">选择更新任务</div>
+        <div class="dialog-section-title" data-i18n="batch.selectTasks">Select tasks to update</div>
         <div class="batch-toolbar">
           <label class="batch-check-all">
             <input type="checkbox" id="batchSelectAll">
-            <span>全选已启用任务</span>
+            <span data-i18n="batch.selectAll">Select all enabled tasks</span>
           </label>
-          <span class="batch-count" id="batchSelectedCount">0 个任务</span>
+          <span class="batch-count" id="batchSelectedCount"></span>
         </div>
         <div class="batch-task-list" id="batchTaskList"></div>
 
         <div class="form-grid">
           <div class="field" id="field-batch-restart-at">
-            <label class="field-label" for="batchRestartAt">统一重启时间</label>
+            <label class="field-label" for="batchRestartAt" data-i18n="batch.restartAt">Unified restart time</label>
             <input class="field-input mono" id="batchRestartAt" type="datetime-local">
-            <span class="field-hint">按本机浏览器时区解释；更新较慢时会自动顺延到任务完成之后</span>
-            <span class="field-error">请选择一个未来的时间</span>
+            <span class="field-hint" data-i18n="batch.restartAt.hint">Interpreted in this browser's time zone; delayed automatically if updates are still running</span>
+            <span class="field-error" data-i18n="batch.restartAt.error">Choose a time in the future</span>
           </div>
           <div class="field">
-            <label class="field-label" for="batchRestartMode">重启方式</label>
+            <label class="field-label" for="batchRestartMode" data-i18n="batch.restartMode">Restart mode</label>
             <select class="field-select" id="batchRestartMode">
-              <option value="restart">直接重启实例</option>
-              <option value="stop_then_open">停止 → 等待停止 → 启动</option>
+              <option value="restart" data-i18n="batch.mode.restart">Restart the instance directly</option>
+              <option value="stop_then_open" data-i18n="batch.mode.stopThenOpen">Stop → wait → start</option>
             </select>
-            <span class="field-hint">在指定时间对每个受影响实例执行一次</span>
+            <span class="field-hint" data-i18n="batch.mode.hint">Runs once per affected instance at the chosen time</span>
           </div>
         </div>
 
         <div class="dialog-note">
           <svg class="icon" aria-hidden="true"><use href="#i-clock"></use></svg>
-          <span>批量部署期间任务串行执行，结束时间不确定，因此计划重启会自动顺延；不会逐个重启实例。全部任务结束后，每个受影响实例会登记一条统一重启；若所选任务属于不同实例，将分别调度。重复登记会合并为同实例的一条计划。</span>
+          <span data-i18n="batch.note">Tasks run one after another and the finish time is unknown, so the restart is delayed until they are done; instances are never restarted one by one. When all tasks have finished, one unified restart is registered per affected instance; instances are scheduled separately. Repeated registrations are merged into one plan per instance.</span>
         </div>
       </div>
       <div class="dialog-footer">
         <div class="footer-actions">
-          <button type="button" class="btn btn-ghost" data-close-dialog="batchDialog">取消</button>
-          <button type="submit" class="btn btn-primary" id="batchSubmitButton">
+          <button type="button" class="btn btn-ghost" data-close-dialog="batchDialog" data-i18n="common.cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary" id="batchSubmitButton" data-requires="write">
             <span class="btn-icon" aria-hidden="true"><svg class="icon icon-sm"><use href="#i-rocket"></use></svg></span>
-            <span>开始批量部署</span>
+            <span data-i18n="batch.submit">Start batch deployment</span>
             <span class="spinner btn-spinner" aria-hidden="true"></span>
           </button>
         </div>
@@ -2629,10 +2777,10 @@
     <form class="dialog-form" id="settingsForm" novalidate>
       <div class="dialog-header">
         <div>
-          <h2 class="dialog-title" id="settingsDialogTitle">系统设置</h2>
-          <p class="dialog-subtitle">修改后即时生效，并写回 config.toml。</p>
+          <h2 class="dialog-title" id="settingsDialogTitle" data-i18n="settings.title">Settings</h2>
+          <p class="dialog-subtitle" data-i18n="settings.subtitle">Changes apply immediately and are written back to config.toml.</p>
         </div>
-        <button type="button" class="icon-btn" data-close-dialog="settingsDialog" aria-label="关闭设置">
+        <button type="button" class="icon-btn" data-close-dialog="settingsDialog" data-i18n-aria-label="settings.aria" aria-label="Close settings">
           <svg class="icon"><use href="#i-close"></use></svg>
         </button>
       </div>
@@ -2642,75 +2790,75 @@
           <span id="settingsFormErrorText"></span>
         </div>
 
-        <div class="dialog-section-title">调度</div>
+        <div class="dialog-section-title" data-i18n="settings.section.schedule">Scheduler</div>
         <div class="form-grid">
           <div class="field" id="field-settings-interval">
-            <label class="field-label" for="settingsInterval">轮询间隔（秒）</label>
+            <label class="field-label" for="settingsInterval" data-i18n="settings.interval">Poll interval (seconds)</label>
             <input class="field-input mono" id="settingsInterval" type="number" min="30" max="86400" step="1">
-            <span class="field-hint">最小 30 秒；建议 300–900 秒</span>
-            <span class="field-error">请输入 30–86400 之间的整数</span>
+            <span class="field-hint" data-i18n="settings.interval.hint">At least 30 s; 300–900 s recommended</span>
+            <span class="field-error" data-i18n="settings.interval.error">Enter a whole number between 30 and 86400</span>
           </div>
           <div class="field">
-            <label class="field-label" for="settingsRestartMode">重启策略</label>
+            <label class="field-label" for="settingsRestartMode" data-i18n="settings.restartMode">Restart policy</label>
             <select class="field-select" id="settingsRestartMode">
-              <option value="restart">直接重启实例</option>
-              <option value="stop_then_open">停止 → 等待停止 → 启动</option>
+              <option value="restart" data-i18n="batch.mode.restart">Restart the instance directly</option>
+              <option value="stop_then_open" data-i18n="batch.mode.stopThenOpen">Stop → wait → start</option>
             </select>
-            <span class="field-hint">对启用了「部署后重启」的任务生效</span>
+            <span class="field-hint" data-i18n="settings.restartMode.hint">Applies to tasks with “restart after deployment” enabled</span>
           </div>
         </div>
 
         <div class="dialog-section-title">MCSManager</div>
         <div class="form-grid">
           <div class="field span-2" id="field-settings-baseurl">
-            <label class="field-label" for="settingsBaseUrl">面板地址</label>
+            <label class="field-label" for="settingsBaseUrl" data-i18n="settings.baseUrl">Panel URL</label>
             <input class="field-input mono" id="settingsBaseUrl" autocomplete="off" placeholder="http://127.0.0.1:23333">
-            <span class="field-error">请输入有效的 http/https 地址</span>
+            <span class="field-error" data-i18n="settings.urlError">Enter a valid http/https URL</span>
           </div>
           <div class="field">
             <label class="field-label" for="settingsApiKey">API Key</label>
-            <input class="field-input mono" id="settingsApiKey" type="password" autocomplete="new-password" placeholder="输入新的 API Key">
-            <span class="field-hint" id="apiKeyHint">留空则保持现有密钥不变</span>
+            <input class="field-input mono" id="settingsApiKey" type="password" autocomplete="new-password">
+            <span class="field-hint" id="apiKeyHint"></span>
           </div>
           <div class="field">
-            <label class="field-label" for="settingsDaemonScheme">Daemon 协议</label>
+            <label class="field-label" for="settingsDaemonScheme" data-i18n="settings.daemonScheme">Daemon protocol</label>
             <select class="field-select" id="settingsDaemonScheme">
-              <option value="">跟随面板地址</option>
+              <option value="" data-i18n="settings.daemonScheme.auto">Same as the panel URL</option>
               <option value="http">HTTP</option>
               <option value="https">HTTPS</option>
             </select>
-            <span class="field-hint">面板 HTTPS、节点 HTTP 时选择 HTTP</span>
+            <span class="field-hint" data-i18n="settings.daemonScheme.hint">Choose HTTP when the panel is behind HTTPS but the node is not</span>
           </div>
           <div class="field" id="field-settings-timeout">
-            <label class="field-label" for="settingsTimeout">请求超时（秒）</label>
+            <label class="field-label" for="settingsTimeout" data-i18n="settings.timeout">Request timeout (seconds)</label>
             <input class="field-input mono" id="settingsTimeout" type="number" min="10" max="1800" step="10">
-            <span class="field-error">请输入 10–1800 之间的整数</span>
+            <span class="field-error" data-i18n="settings.timeout.error">Enter a whole number between 10 and 1800</span>
           </div>
           <div class="field" id="field-settings-api-interval">
-            <label class="field-label" for="settingsApiInterval">API 操作间隔（毫秒）</label>
+            <label class="field-label" for="settingsApiInterval" data-i18n="settings.apiInterval">Minimum API interval (ms)</label>
             <input class="field-input mono" id="settingsApiInterval" type="number" min="0" max="5000" step="50">
-            <span class="field-hint">所有面板 API 的最小间隔，默认 800 ms；并发部署时建议 1000–1500 ms</span>
-            <span class="field-error">请输入 0–5000 之间的整数</span>
+            <span class="field-hint" data-i18n="settings.apiInterval.hint">Spacing between panel API calls, default 800 ms; 1000–1500 ms for parallel deployments</span>
+            <span class="field-error" data-i18n="settings.apiInterval.error">Enter a whole number between 0 and 5000</span>
           </div>
           <div class="field" id="field-settings-api-retries">
-            <label class="field-label" for="settingsApiRetries">冷却 / 上传重试次数</label>
+            <label class="field-label" for="settingsApiRetries" data-i18n="settings.apiRetries">Cooldown / upload retries</label>
             <input class="field-input mono" id="settingsApiRetries" type="number" min="1" max="10" step="1">
-            <span class="field-hint">遇到 MCSM「此操作冷却中」或 Daemon 5xx 直传失败时自动重试</span>
-            <span class="field-error">请输入 1–10 之间的整数</span>
+            <span class="field-hint" data-i18n="settings.apiRetries.hint">Retries when MCSM reports an operation cooldown or the daemon upload answers 5xx</span>
+            <span class="field-error" data-i18n="settings.apiRetries.error">Enter a whole number between 1 and 10</span>
           </div>
           <div class="field" id="field-settings-url-threshold">
-            <label class="field-label" for="settingsUrlThreshold">URL 下载阈值（MB）</label>
+            <label class="field-label" for="settingsUrlThreshold" data-i18n="settings.urlThreshold">URL download threshold (MB)</label>
             <input class="field-input mono" id="settingsUrlThreshold" type="number" min="0" max="4096" step="1">
-            <span class="field-hint">文件达到此大小后由 Daemon 从公开 URL 下载，避免大文件直传；0 表示关闭</span>
-            <span class="field-error">请输入 0–4096 之间的整数</span>
+            <span class="field-hint" data-i18n="settings.urlThreshold.hint">From this size the daemon downloads from the public URL instead of a direct upload; 0 disables it</span>
+            <span class="field-error" data-i18n="settings.urlThreshold.error">Enter a whole number between 0 and 4096</span>
           </div>
           <div class="switch-row">
             <div class="switch-copy">
-              <span class="switch-title">跳过 TLS 证书校验</span>
-              <span class="switch-hint">仅用于自签名证书的内网环境</span>
+              <span class="switch-title" id="settingsInsecureLabel" data-i18n="settings.insecure">Skip TLS certificate validation</span>
+              <span class="switch-hint" data-i18n="settings.insecure.hint">Only for self-signed certificates on a private network</span>
             </div>
             <label class="switch">
-              <input type="checkbox" id="settingsInsecure">
+              <input type="checkbox" id="settingsInsecure" aria-labelledby="settingsInsecureLabel">
               <span class="switch-track"></span>
             </label>
           </div>
@@ -2720,46 +2868,46 @@
         <div class="form-grid">
           <div class="field span-2">
             <label class="field-label" for="settingsGithubToken">Personal Access Token</label>
-            <input class="field-input mono" id="settingsGithubToken" type="password" autocomplete="new-password" placeholder="ghp_…（可选）">
-            <span class="field-hint" id="githubTokenHint">留空则保持现有 Token 不变；匿名限额 60 次/小时</span>
+            <input class="field-input mono" id="settingsGithubToken" type="password" autocomplete="new-password">
+            <span class="field-hint" id="githubTokenHint"></span>
           </div>
           <div class="field span-2" id="field-settings-githubapi">
-            <label class="field-label" for="settingsGithubApi">GitHub API 地址</label>
+            <label class="field-label" for="settingsGithubApi" data-i18n="settings.githubApi">GitHub API URL</label>
             <input class="field-input mono" id="settingsGithubApi" autocomplete="off" placeholder="https://api.github.com">
-            <span class="field-hint">GitHub Enterprise 可改为自定义 API 地址</span>
-            <span class="field-error">请输入有效的 http/https 地址</span>
+            <span class="field-hint" data-i18n="settings.githubApi.hint">Point this at a GitHub Enterprise instance if you use one</span>
+            <span class="field-error" data-i18n="settings.urlError">Enter a valid http/https URL</span>
           </div>
           <div class="field span-2">
-            <label class="field-label">配置文件</label>
+            <span class="field-label" data-i18n="settings.configFile">Configuration file</span>
             <div class="dialog-note">
               <svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg>
               <span class="mono" id="settingsPath">—</span>
             </div>
-            <span class="field-hint">修改监听地址需重启进程；其余配置支持热更新。</span>
+            <span class="field-hint" data-i18n="settings.configFile.hint">Changing the listen address needs a process restart; everything else is hot-reloaded.</span>
           </div>
         </div>
 
-        <div class="dialog-section-title">内容平台</div>
+        <div class="dialog-section-title" data-i18n="settings.section.providers">Content platforms</div>
         <div class="form-grid">
           <div class="field span-2">
             <label class="field-label" for="settingsCurseforgeKey">CurseForge API Key</label>
-            <input class="field-input mono" id="settingsCurseforgeKey" type="password" autocomplete="new-password" placeholder="输入 CurseForge API Key">
-            <span class="field-hint" id="curseforgeKeyHint">仅 CurseForge 来源需要；留空保持现有 Key 不变</span>
+            <input class="field-input mono" id="settingsCurseforgeKey" type="password" autocomplete="new-password">
+            <span class="field-hint" id="curseforgeKeyHint"></span>
           </div>
           <div class="field span-2">
             <div class="dialog-note">
               <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
-              <span>Modrinth 不需要密钥。SpigotMC 通过 Spiget 社区 API 访问；外部托管资源只提供页面 URL 时无法自动下载，会给出明确错误，请改用 GitHub 或 Modrinth 来源。</span>
+              <span data-i18n="settings.providers.note">Modrinth needs no key. SpigotMC is accessed through the community Spiget API; externally hosted resources only expose a page URL and cannot be downloaded automatically — use the project's GitHub or Modrinth source instead.</span>
             </div>
           </div>
         </div>
       </div>
       <div class="dialog-footer">
         <div class="footer-actions">
-          <button type="button" class="btn btn-ghost" data-close-dialog="settingsDialog">取消</button>
+          <button type="button" class="btn btn-ghost" data-close-dialog="settingsDialog" data-i18n="common.cancel">Cancel</button>
           <button type="submit" class="btn btn-primary" id="settingsSubmitButton">
             <span class="btn-icon" aria-hidden="true"><svg class="icon icon-sm"><use href="#i-check"></use></svg></span>
-            <span>保存设置</span>
+            <span data-i18n="settings.submit">Save settings</span>
             <span class="spinner btn-spinner" aria-hidden="true"></span>
           </button>
         </div>
@@ -2770,7 +2918,7 @@
   <dialog class="sheet sheet-small" id="confirmDialog" aria-labelledby="confirmTitle">
     <div class="dialog-header">
       <div>
-        <h2 class="dialog-title" id="confirmTitle">确认操作</h2>
+        <h2 class="dialog-title" id="confirmTitle" data-i18n="confirm.title">Confirm</h2>
       </div>
     </div>
     <div class="dialog-body">
@@ -2778,14 +2926,36 @@
     </div>
     <div class="dialog-footer">
       <div class="footer-actions">
-        <button type="button" class="btn btn-ghost" id="confirmCancel">取消</button>
-        <button type="button" class="btn" id="confirmAccept">确认</button>
+        <button type="button" class="btn btn-ghost" id="confirmCancel" data-i18n="common.cancel">Cancel</button>
+        <button type="button" class="btn" id="confirmAccept" data-i18n="common.confirm">Confirm</button>
       </div>
     </div>
   </dialog>
 
+  <dialog class="sheet sheet-small" id="idleDialog" aria-labelledby="idleTitle">
+    <div class="dialog-header">
+      <div>
+        <h2 class="dialog-title" id="idleTitle" data-i18n="idle.title">Still there?</h2>
+      </div>
+    </div>
+    <div class="dialog-body">
+      <p class="confirm-copy" id="idleMessage"></p>
+    </div>
+    <div class="dialog-footer">
+      <div class="footer-actions">
+        <button type="button" class="btn btn-primary" id="idleStayButton" data-i18n="idle.stay">Stay signed in</button>
+      </div>
+    </div>
+  </dialog>
+
+  <form id="logoutForm" class="sr-only" method="post" action="/auth/logout" aria-hidden="true">
+    <input type="hidden" name="csrf_token" id="logoutCsrf">
+    <input type="hidden" name="reason" id="logoutReason">
+  </form>
+
   <noscript>
-    <div style="padding:24px;color:#d70015">此控制台需要启用 JavaScript。</div>
+    <style>html.i18n-pending body { visibility: visible; }</style>
+    <div style="padding:24px;color:#d70015">This console requires JavaScript.</div>
   </noscript>
 
   <script src="/app.js" defer></script>

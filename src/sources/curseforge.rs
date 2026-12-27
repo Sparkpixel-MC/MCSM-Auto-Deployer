@@ -1,8 +1,9 @@
 //! CurseForge for Studios API: https://docs.curseforge.com/rest-api/
 
 use crate::config::{ProvidersConfig, SourceType, TaskConfig};
+use crate::i18n::Text;
 use crate::sources::{get_json, ResolvedArtifact};
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 
@@ -48,36 +49,90 @@ pub async fn resolve(
 ) -> Result<ResolvedArtifact> {
     if config.curseforge_api_key.trim().is_empty() || config.curseforge_api_key.starts_with("YOUR_")
     {
-        bail!("CurseForge 需要 API Key，请先在设置中配置 providers.curseforge_api_key");
+        bail!(Text::new("err.source.curseforge_api_key_missing", &[]));
     }
     let project = task.source_id();
-    let mod_id: u64 = project.parse().context("CurseForge 项目 ID 必须是数字")?;
+    let mod_id: u64 = project.parse().map_err(|_| {
+        anyhow!(Text::new(
+            "err.source.curseforge_invalid_id",
+            &[("project", project.to_string().into())],
+        ))
+    })?;
     let base = config.curseforge_base.trim_end_matches('/');
-    let mut url = Url::parse(&format!("{base}/mods/{mod_id}/files"))
-        .with_context(|| format!("CurseForge API 地址无效: {base}"))?;
-    {
-        let mut query = url.query_pairs_mut();
-        query.append_pair("pageSize", "50");
-        query.append_pair("index", "0");
-        if let Some(game_version) = task.game_versions.first() {
-            query.append_pair("gameVersion", game_version);
-        }
-        if let Some(loader) = task.loaders.first() {
-            let loader_type = loader_type(loader)
-                .with_context(|| format!("不支持的 CurseForge 加载器: {loader}"))?;
-            query.append_pair("modLoaderType", &loader_type.to_string());
+    // The API takes one game version and one loader per request, so every
+    // combination the task asks for is queried separately and merged.
+    let game_versions: Vec<&str> = if task.game_versions.is_empty() {
+        vec![""]
+    } else {
+        task.game_versions.iter().map(String::as_str).collect()
+    };
+    let mut loaders: Vec<Option<u8>> = if task.loaders.is_empty() {
+        vec![None]
+    } else {
+        Vec::new()
+    };
+    for loader in &task.loaders {
+        let loader_type = loader_type(loader).ok_or_else(|| {
+            anyhow!(Text::new(
+                "err.source.curseforge_unsupported_loader",
+                &[("loader", loader.clone().into())],
+            ))
+        })?;
+        if !loaders.contains(&Some(loader_type)) {
+            loaders.push(Some(loader_type));
         }
     }
-    let response: CurseResponse = get_json(
-        client,
-        url,
-        &config.user_agent,
-        "CurseForge",
-        &[("x-api-key", config.curseforge_api_key.trim())],
-    )
-    .await?;
+    let mut files: Vec<CurseFile> = Vec::new();
+    for game_version in &game_versions {
+        for loader in &loaders {
+            // Newest first is requested explicitly, and up to three pages
+            // are read so a long-lived project still exposes the file that
+            // matches the filters.
+            for index in 0..3_u32 {
+                let mut url =
+                    Url::parse(&format!("{base}/mods/{mod_id}/files")).map_err(|error| {
+                        anyhow!(Text::new(
+                            "err.source.curseforge_base_invalid",
+                            &[
+                                ("base", base.to_string().into()),
+                                ("error", error.to_string().into()),
+                            ],
+                        ))
+                    })?;
+                {
+                    let mut query = url.query_pairs_mut();
+                    query.append_pair("pageSize", "50");
+                    query.append_pair("index", &index.to_string());
+                    query.append_pair("sortField", "dateCreated");
+                    query.append_pair("sortOrder", "desc");
+                    if !game_version.is_empty() {
+                        query.append_pair("gameVersion", game_version);
+                    }
+                    if let Some(loader_type) = loader {
+                        query.append_pair("modLoaderType", &loader_type.to_string());
+                    }
+                }
+                let response: CurseResponse = get_json(
+                    client,
+                    url,
+                    &config.user_agent,
+                    "CurseForge",
+                    &[("x-api-key", config.curseforge_api_key.trim())],
+                )
+                .await?;
+                let page_was_full = response.data.len() >= 50;
+                for file in response.data {
+                    if !files.iter().any(|known: &CurseFile| known.id == file.id) {
+                        files.push(file);
+                    }
+                }
+                if !page_was_full {
+                    break;
+                }
+            }
+        }
+    }
     let regex = task.compiled_asset_regex()?;
-    let mut files = response.data;
     files.sort_by(|left, right| right.file_date.cmp(&left.file_date));
     let mut inspected = 0_usize;
     let mut skipped_prerelease = 0_usize;
@@ -98,11 +153,13 @@ pub async fn resolve(
             .clone()
             .filter(|url| !url.trim().is_empty())
         else {
-            bail!(
-                "CurseForge 文件 {}（id={}）未提供 downloadUrl，作者可能禁用了第三方分发",
-                file.file_name,
-                file.id
-            );
+            bail!(Text::new(
+                "err.source.curseforge_no_download_url",
+                &[
+                    ("file", file.file_name.clone().into()),
+                    ("id", file.id.to_string().into()),
+                ],
+            ));
         };
         return Ok(ResolvedArtifact {
             provider: SourceType::Curseforge,
@@ -111,6 +168,7 @@ pub async fn resolve(
             } else {
                 file.display_name.clone()
             },
+            version_key: format!("curseforge:{}", file.id),
             release_name: if file.display_name.trim().is_empty() {
                 file.file_name.clone()
             } else {
@@ -134,14 +192,18 @@ pub async fn resolve(
         });
     }
     if inspected == 0 && skipped_prerelease > 0 {
-        bail!(
-            "没有匹配的 CurseForge 正式版本（已跳过 {skipped_prerelease} 个 beta/alpha 文件）。可在任务中开启预发布",
-        );
+        bail!(Text::new(
+            "err.source.curseforge_only_prerelease",
+            &[("skipped", skipped_prerelease.to_string().into())],
+        ));
     }
-    bail!(
-        "未找到匹配 {} 的 CurseForge 文件（项目 {mod_id}），请检查游戏版本、加载器和预发布选项",
-        regex.as_str()
-    )
+    bail!(Text::new(
+        "err.source.curseforge_no_match",
+        &[
+            ("pattern", regex.as_str().into()),
+            ("project", mod_id.to_string().into()),
+        ],
+    ))
 }
 
 fn game_versions_match(task: &TaskConfig, file: &CurseFile) -> bool {

@@ -10,8 +10,6 @@ pub struct ApiEnvelope<T> {
     pub status: i64,
     #[serde(default)]
     pub data: Option<T>,
-    #[serde(default)]
-    pub time: Option<i64>,
 }
 
 /// Credentials returned by POST /api/files/upload.
@@ -70,6 +68,9 @@ pub struct FileEntry {
     pub name: String,
     #[serde(rename = "type", default)]
     pub kind: i64,
+    /// Bytes; absent on very old daemons.
+    #[serde(default)]
+    pub size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -114,7 +115,6 @@ pub struct UploadTarget {
 
 #[derive(Debug, Clone)]
 pub struct UploadOutcome {
-    pub upload_dir: String,
     pub uploaded_path: String,
     pub final_path: String,
     pub bytes: u64,

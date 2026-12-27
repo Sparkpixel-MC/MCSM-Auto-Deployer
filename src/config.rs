@@ -3,15 +3,17 @@
 //! The whole application is configured by a single TOML document. The file is
 //! deliberately plain data so it can be edited by hand or through the web UI.
 
+use crate::i18n::{L10n, Text};
 use anyhow::{anyhow, bail, Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::path::Path;
 
-fn default_user_agent() -> String {
+/// `User-Agent` sent to GitHub, Modrinth, CurseForge and Spiget.
+pub fn user_agent() -> String {
     format!(
-        "MCSM-Auto-Deployer/{} (+https://github.com/)",
+        "MCSM-Auto-Deployer/{} (+https://github.com/Sparkpixel-MC/MCSM-Auto-Deployer)",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -35,15 +37,6 @@ impl TaskCategory {
             Self::Plugin => "plugin",
             Self::Mod => "mod",
             Self::Other => "other",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Core => "服务端核心",
-            Self::Plugin => "插件",
-            Self::Mod => "模组",
-            Self::Other => "其他",
         }
     }
 }
@@ -187,8 +180,12 @@ fn default_cleanup_max_files() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GithubConfig {
+    /// API origin; change it for GitHub Enterprise or a mirror.
     pub api_base: String,
+    /// Optional; raises the API rate limit from 60 to 5 000 requests per hour.
     pub token: String,
+    /// Not configurable; filled in by [`Config::normalize`].
+    #[serde(skip)]
     pub user_agent: String,
 }
 
@@ -198,8 +195,11 @@ pub struct GithubConfig {
 pub struct ProvidersConfig {
     pub modrinth_base: String,
     pub curseforge_base: String,
+    /// Required by CurseForge tasks.
     pub curseforge_api_key: String,
     pub spiget_base: String,
+    /// Not configurable; filled in by [`Config::normalize`].
+    #[serde(skip)]
     pub user_agent: String,
 }
 
@@ -210,7 +210,7 @@ impl Default for ProvidersConfig {
             curseforge_base: "https://api.curseforge.com/v1".to_string(),
             curseforge_api_key: String::new(),
             spiget_base: "https://api.spiget.org/v2".to_string(),
-            user_agent: default_user_agent(),
+            user_agent: user_agent(),
         }
     }
 }
@@ -220,7 +220,7 @@ impl Default for GithubConfig {
         Self {
             api_base: "https://api.github.com".to_string(),
             token: String::new(),
-            user_agent: default_user_agent(),
+            user_agent: user_agent(),
         }
     }
 }
@@ -323,7 +323,15 @@ impl TaskConfig {
         } else {
             self.asset_regex.trim()
         };
-        Regex::new(pattern).with_context(|| format!("任务「{}」的 asset_regex 无效", self.name))
+        Regex::new(pattern).map_err(|error| {
+            anyhow!(Text::new(
+                "err.config.asset_regex_invalid",
+                &[
+                    ("name", self.name.clone().into()),
+                    ("error", error.to_string().into()),
+                ],
+            ))
+        })
     }
 
     pub fn compiled_cleanup_regex(&self) -> Result<Option<Regex>> {
@@ -331,9 +339,15 @@ impl TaskConfig {
         if pattern.is_empty() {
             return Ok(None);
         }
-        Regex::new(pattern)
-            .map(Some)
-            .with_context(|| format!("任务「{}」的 cleanup_regex 无效", self.name))
+        Regex::new(pattern).map(Some).map_err(|error| {
+            anyhow!(Text::new(
+                "err.config.cleanup_regex_invalid",
+                &[
+                    ("name", self.name.clone().into()),
+                    ("error", error.to_string().into()),
+                ],
+            ))
+        })
     }
 
     pub fn restart_mode(&self, fallback: RestartMode) -> RestartMode {
@@ -345,111 +359,206 @@ impl TaskConfig {
     }
 }
 
-/// Single sign-on configuration. All fields are intentionally plain strings so
-/// a missing or placeholder value can be reported without making the whole
-/// configuration invalid at startup.
+/// Dashboard permission level derived from a signed-in user's CasDoor roles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// Read-only: status and logs only.
+    #[default]
+    Viewer,
+    /// May check, deploy and restart, but cannot change tasks or settings.
+    Operator,
+    /// Full access.
+    Admin,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Operator => "operator",
+            Self::Admin => "admin",
+        }
+    }
+
+    /// Catalogue key of the human-readable role name.
+    pub fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Viewer => "role.viewer",
+            Self::Operator => "role.operator",
+            Self::Admin => "role.admin",
+        }
+    }
+
+    /// Whether the role may perform any state-changing request.
+    pub fn can_write(self) -> bool {
+        matches!(self, Self::Operator | Self::Admin)
+    }
+
+    /// Changing tasks and settings is reserved for admins.
+    pub fn can_configure(self) -> bool {
+        matches!(self, Self::Admin)
+    }
+}
+
+/// CasDoor single sign-on configuration. All fields are intentionally plain
+/// values so a missing or placeholder value can be reported without making the
+/// whole configuration invalid at startup.
+///
+/// CasDoor exposes one fixed set of OAuth 2.0 / OIDC endpoints relative to its
+/// origin, so only `endpoint` is configured and the rest is derived. Access is
+/// granted through CasDoor roles: a user must hold at least one of the roles
+/// listed in `admin_roles`, `operator_roles` or `viewer_roles`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SsoConfig {
-    pub enabled: bool,
-    pub protocol: String,
-    pub authorize_url: String,
-    pub token_url: String,
-    pub userinfo_url: String,
-    pub logout_url: String,
+    /// CasDoor server origin, without a trailing slash.
+    pub endpoint: String,
+    /// Client ID of the CasDoor application.
     pub client_id: String,
+    /// Client secret of the CasDoor application.
     pub client_secret: String,
+    /// Must exactly match a Redirect URL registered on the CasDoor application.
     pub redirect_uri: String,
+    /// Where CasDoor sends the browser after sign-out. Must also be registered
+    /// as a Redirect URL. Empty derives `<origin>/auth/logged-out`.
+    pub post_logout_redirect_uri: String,
+    /// CasDoor only returns the user's roles when this contains `profile`.
     pub scope: String,
+    /// CasDoor roles that grant full access.
+    pub admin_roles: Vec<String>,
+    /// CasDoor roles that may check, deploy and restart, but not change tasks
+    /// or settings.
+    pub operator_roles: Vec<String>,
+    /// CasDoor roles with read-only access.
+    pub viewer_roles: Vec<String>,
+    /// Absolute session lifetime.
     pub session_ttl_seconds: u64,
+    /// Sign the session out after this many seconds without user interaction.
+    /// 0 disables the idle timeout.
+    pub idle_timeout_seconds: u64,
+    /// Also end the CasDoor session when the idle timeout fires, so the user
+    /// has to sign in to CasDoor again instead of being let straight back in.
+    pub idle_logout_from_casdoor: bool,
 }
 
 impl Default for SsoConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
-            protocol: "oidc".to_string(),
-            authorize_url: String::new(),
-            token_url: String::new(),
-            userinfo_url: String::new(),
-            logout_url: String::new(),
+            endpoint: String::new(),
             client_id: String::new(),
             client_secret: String::new(),
             redirect_uri: String::new(),
-            scope: "openid profile".to_string(),
+            post_logout_redirect_uri: String::new(),
+            scope: "openid profile email".to_string(),
+            admin_roles: Vec::new(),
+            operator_roles: Vec::new(),
+            viewer_roles: Vec::new(),
             session_ttl_seconds: 3600,
+            idle_timeout_seconds: 1800,
+            idle_logout_from_casdoor: true,
         }
     }
 }
 
 impl SsoConfig {
+    /// Single sign-on is the only way in, so the dashboard stays locked until
+    /// every value below is present and no placeholder is left.
     pub fn is_configured(&self) -> bool {
-        self.enabled && self.missing_fields().is_empty()
+        self.missing_fields().is_empty()
     }
 
     /// Return field names only. Never return a configured value because this
     /// list is rendered into the unauthenticated diagnostics page.
     pub fn missing_fields(&self) -> Vec<&'static str> {
         let mut missing = Vec::new();
-        if !self.enabled {
-            missing.push("enabled");
-        }
-        for (name, value, allow_placeholder) in [
-            ("protocol", &self.protocol, false),
-            ("authorize_url", &self.authorize_url, false),
-            ("token_url", &self.token_url, false),
-            ("userinfo_url", &self.userinfo_url, false),
-            ("logout_url", &self.logout_url, false),
-            ("client_id", &self.client_id, false),
-            ("client_secret", &self.client_secret, false),
-            ("redirect_uri", &self.redirect_uri, false),
-            ("scope", &self.scope, false),
+        for (name, value) in [
+            ("endpoint", &self.endpoint),
+            ("client_id", &self.client_id),
+            ("client_secret", &self.client_secret),
+            ("redirect_uri", &self.redirect_uri),
+            ("scope", &self.scope),
         ] {
-            if value.trim().is_empty() || (!allow_placeholder && is_placeholder(value)) {
+            if value.trim().is_empty() || is_placeholder(value) {
                 missing.push(name);
-            }
-        }
-        if !matches!(self.protocol.as_str(), "oidc" | "oauth2") {
-            if !missing.contains(&"protocol") {
-                missing.push("protocol");
             }
         }
         for (name, value) in [
-            ("authorize_url", &self.authorize_url),
-            ("token_url", &self.token_url),
-            ("userinfo_url", &self.userinfo_url),
-            ("logout_url", &self.logout_url),
+            ("endpoint", &self.endpoint),
             ("redirect_uri", &self.redirect_uri),
         ] {
-            if let Ok(url) = reqwest::Url::parse(value.trim()) {
-                if url.scheme() != "http" && url.scheme() != "https" {
-                    if !missing.contains(&name) {
-                        missing.push(name);
-                    }
-                }
-            } else if !missing.contains(&name) {
+            if !missing.contains(&name) && !is_http_url(value) {
                 missing.push(name);
             }
+        }
+        if !self.post_logout_redirect_uri.trim().is_empty()
+            && !is_http_url(&self.post_logout_redirect_uri)
+        {
+            missing.push("post_logout_redirect_uri");
+        }
+        if self.admin_roles.is_empty()
+            && self.operator_roles.is_empty()
+            && self.viewer_roles.is_empty()
+        {
+            missing.push("roles");
         }
         missing
     }
 
     pub fn normalized(mut self) -> Self {
-        self.protocol = self.protocol.trim().to_ascii_lowercase();
-        self.authorize_url = self.authorize_url.trim().to_string();
-        self.token_url = self.token_url.trim().to_string();
-        self.userinfo_url = self.userinfo_url.trim().to_string();
-        self.logout_url = self.logout_url.trim().to_string();
+        self.endpoint = self.endpoint.trim().trim_end_matches('/').to_string();
         self.client_id = self.client_id.trim().to_string();
         self.client_secret = self.client_secret.trim().to_string();
         self.redirect_uri = self.redirect_uri.trim().to_string();
-        self.scope = self.scope.trim().to_string();
+        self.post_logout_redirect_uri = self.post_logout_redirect_uri.trim().to_string();
+        self.scope = self.scope.split_whitespace().collect::<Vec<_>>().join(" ");
+        if self.scope.is_empty() {
+            self.scope = Self::default().scope;
+        }
+        self.admin_roles = normalise_list(&self.admin_roles);
+        self.operator_roles = normalise_list(&self.operator_roles);
+        self.viewer_roles = normalise_list(&self.viewer_roles);
         if self.session_ttl_seconds == 0 {
             self.session_ttl_seconds = 3600;
         }
         self.session_ttl_seconds = self.session_ttl_seconds.clamp(60, 604_800);
+        if self.idle_timeout_seconds != 0 {
+            self.idle_timeout_seconds = self.idle_timeout_seconds.clamp(60, 2_592_000);
+        }
         self
     }
+
+    /// The sign-out landing page, derived from the callback origin when not
+    /// configured explicitly.
+    pub fn effective_post_logout_redirect_uri(&self) -> String {
+        let configured = self.post_logout_redirect_uri.trim();
+        if !configured.is_empty() {
+            return configured.to_string();
+        }
+        reqwest::Url::parse(&self.redirect_uri)
+            .map(|mut url| {
+                url.set_path("/auth/logged-out");
+                url.set_query(None);
+                url.set_fragment(None);
+                url.to_string()
+            })
+            .unwrap_or_else(|_| "/auth/logged-out".to_string())
+    }
+
+    /// Role lists in descending order of privilege.
+    pub fn role_lists(&self) -> [(Role, &[String]); 3] {
+        [
+            (Role::Admin, &self.admin_roles),
+            (Role::Operator, &self.operator_roles),
+            (Role::Viewer, &self.viewer_roles),
+        ]
+    }
+}
+
+fn is_http_url(value: &str) -> bool {
+    reqwest::Url::parse(value.trim())
+        .map(|url| url.scheme() == "http" || url.scheme() == "https")
+        .unwrap_or(false)
 }
 
 fn is_placeholder(value: &str) -> bool {
@@ -458,7 +567,7 @@ fn is_placeholder(value: &str) -> bool {
         || value.starts_with("your_")
         || value.contains("your_")
         || value.contains("your-host")
-        || value.contains("sso.example.com")
+        || value.contains("example.com")
         || matches!(
             value.as_str(),
             "11111" | "changeme" | "change-me" | "test" | "placeholder"
@@ -495,10 +604,15 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("无法读取配置文件 {}", path.display()))?;
-        let mut config: Self = toml::from_str(&raw)
-            .with_context(|| format!("配置文件 {} 的 TOML 格式无效", path.display()))?;
+        Self::parse(&raw, &L10n::default())
+            .with_context(|| format!("配置文件 {} 无效", path.display()))
+    }
+
+    /// Parses a TOML document, then normalises and validates it.
+    pub fn parse(raw: &str, l10n: &L10n) -> Result<Self> {
+        let mut config: Self = toml::from_str(raw).context("配置文件的 TOML 格式无效")?;
         config.normalize();
-        config.validate()?;
+        config.validate(l10n)?;
         Ok(config)
     }
 
@@ -548,9 +662,7 @@ impl Config {
             self.github.api_base = "https://api.github.com".to_string();
         }
         self.github.token = self.github.token.trim().to_string();
-        if self.github.user_agent.trim().is_empty() {
-            self.github.user_agent = default_user_agent();
-        }
+        self.github.user_agent = user_agent();
 
         self.providers.modrinth_base = self
             .providers
@@ -580,9 +692,7 @@ impl Config {
             self.providers.spiget_base = "https://api.spiget.org/v2".to_string();
         }
         self.providers.curseforge_api_key = self.providers.curseforge_api_key.trim().to_string();
-        if self.providers.user_agent.trim().is_empty() {
-            self.providers.user_agent = default_user_agent();
-        }
+        self.providers.user_agent = user_agent();
         self.sso = self.sso.clone().normalized();
 
         let mut used_ids = std::collections::HashSet::new();
@@ -616,17 +726,17 @@ impl Config {
         }
     }
 
-    pub fn validate(&self) -> Result<()> {
+    pub fn validate(&self, l10n: &L10n) -> Result<()> {
         let _: SocketAddr = self
             .server
             .bind
             .parse()
-            .with_context(|| format!("server.bind 不是有效的监听地址: {}", self.server.bind))?;
+            .with_context(|| l10n.trf("config.bind", &[("value", &self.server.bind)]))?;
         if self.server.poll_interval_secs < 30 {
-            bail!("server.poll_interval_secs 不能小于 30 秒，以免耗尽 GitHub API 限额");
+            bail!("{}", l10n.tr("config.poll_min"));
         }
         if self.server.poll_interval_secs > 86_400 {
-            bail!("server.poll_interval_secs 不能大于 86400 秒");
+            bail!("{}", l10n.tr("config.poll_max"));
         }
         let state_path = std::path::Path::new(&self.server.state_file);
         if state_path.is_absolute()
@@ -634,89 +744,144 @@ impl Config {
                 .components()
                 .any(|component| matches!(component, std::path::Component::ParentDir))
         {
-            bail!("server.state_file 必须是相对路径且不能包含 ..");
+            bail!("{}", l10n.tr("config.state_file"));
         }
         if self.mcsm.timeout_secs < 10 {
-            bail!("mcsm.timeout_secs 不能小于 10 秒");
+            bail!("{}", l10n.tr("config.mcsm_timeout"));
         }
         let base = reqwest::Url::parse(&self.mcsm.base_url)
-            .with_context(|| format!("mcsm.base_url 无效: {}", self.mcsm.base_url))?;
+            .with_context(|| l10n.trf("config.mcsm_base_url", &[("value", &self.mcsm.base_url)]))?;
         if base.scheme() != "http" && base.scheme() != "https" {
-            bail!("mcsm.base_url 只支持 http/https");
+            bail!("{}", l10n.tr("config.http_only"));
         }
         if let Some(scheme) = &self.mcsm.daemon_scheme {
             if scheme != "http" && scheme != "https" {
-                bail!("mcsm.daemon_scheme 只能是 http 或 https");
+                bail!("{}", l10n.tr("config.daemon_scheme"));
             }
         }
-        let github_base = reqwest::Url::parse(&self.github.api_base)
-            .with_context(|| format!("github.api_base 无效: {}", self.github.api_base))?;
+        let github_base = reqwest::Url::parse(&self.github.api_base).with_context(|| {
+            l10n.trf(
+                "config.github_base_url",
+                &[("value", &self.github.api_base)],
+            )
+        })?;
         if github_base.scheme() != "http" && github_base.scheme() != "https" {
-            bail!("github.api_base 只支持 http/https");
-        }
-        if self.github.user_agent.trim().is_empty() {
-            bail!("github.user_agent 不能为空");
+            bail!("{}", l10n.tr("config.http_only"));
         }
         for (name, value) in [
             ("providers.modrinth_base", &self.providers.modrinth_base),
             ("providers.curseforge_base", &self.providers.curseforge_base),
             ("providers.spiget_base", &self.providers.spiget_base),
         ] {
-            let parsed =
-                reqwest::Url::parse(value).with_context(|| format!("{name} 无效: {value}"))?;
+            let parsed = reqwest::Url::parse(value).with_context(|| {
+                l10n.trf("config.provider_url", &[("name", name), ("value", value)])
+            })?;
             if parsed.scheme() != "http" && parsed.scheme() != "https" {
-                bail!("{name} 只支持 http/https");
+                bail!("{}", l10n.tr("config.http_only"));
             }
-        }
-        if self.providers.user_agent.trim().is_empty() {
-            bail!("providers.user_agent 不能为空");
         }
 
         let mut ids = std::collections::HashSet::new();
         for (index, task) in self.tasks.iter().enumerate() {
-            let label = if task.name.is_empty() {
-                format!("#{}", index + 1)
+            let number = (index + 1).to_string();
+            let unnamed = task.name.is_empty();
+            let label = if unnamed {
+                l10n.trf("config.task_number", &[("n", &number)])
             } else {
                 task.name.clone()
             };
-            if task.name.is_empty() {
-                bail!("第 {} 个任务缺少 name", index + 1);
+            let named = |key: &str| l10n.trf(key, &[("name", &label)]);
+            if unnamed {
+                bail!(
+                    "{}",
+                    l10n.trf("config.task_missing_name", &[("n", &number)])
+                );
             }
             if task.id.is_empty() {
-                bail!("任务「{label}」缺少 id");
+                bail!("{}", named("config.task_missing_id"));
             }
             if !ids.insert(task.id.clone()) {
-                bail!("任务 id 重复: {}", task.id);
+                bail!(
+                    "{}",
+                    l10n.trf("config.task_duplicate_id", &[("id", &task.id)])
+                );
             }
-            validate_source(task.source_type, &task.source)
-                .with_context(|| format!("任务「{label}」的 source 无效"))?;
+            validate_source(task.source_type, &task.source, l10n)
+                .with_context(|| l10n.trf("config.task_source_invalid", &[("name", &label)]))?;
             if task.source_type == SourceType::Github && task.asset_regex.is_empty() {
-                bail!("任务「{label}」使用 GitHub 时 asset_regex 不能为空");
+                bail!("{}", named("config.task_asset_regex_required"));
             }
-            task.compiled_asset_regex()?;
-            task.compiled_cleanup_regex()?;
+            Regex::new(task.asset_regex.trim())
+                .map_err(|_| anyhow!("{}", named("config.task_asset_regex_invalid")))?;
+            if !task.cleanup_regex.trim().is_empty() {
+                Regex::new(task.cleanup_regex.trim())
+                    .map_err(|_| anyhow!("{}", named("config.task_cleanup_regex_invalid")))?;
+            }
             if task.cleanup_old && !task.target_is_dir() {
-                bail!("任务「{label}」启用旧文件清理时，mcsm_target_path 必须是目录（以 / 结尾）");
+                bail!("{}", named("config.task_cleanup_dir"));
             }
             if task.mcsm_daemon_id.is_empty() {
-                bail!("任务「{label}」缺少 mcsm_daemon_id");
+                bail!("{}", named("config.task_daemon_required"));
             }
             if task.mcsm_instance_uuid.is_empty() {
-                bail!("任务「{label}」缺少 mcsm_instance_uuid");
+                bail!("{}", named("config.task_instance_required"));
             }
             if task.mcsm_target_path.is_empty() || task.mcsm_target_path == "/" {
-                bail!("任务「{label}」的 mcsm_target_path 不能为空");
+                bail!("{}", named("config.task_target_empty"));
             }
             if task.mcsm_target_path.contains("..") {
-                bail!("任务「{label}」的 mcsm_target_path 不允许包含 ..");
+                bail!("{}", named("config.task_target_dotdot"));
             }
         }
         Ok(())
     }
 
+    /// Serialises the configuration for its file, leaving out every value that
+    /// equals its default so the file only shows what was actually chosen.
+    /// Reading the result back yields the same configuration because the
+    /// defaults are filled in again.
     pub fn to_toml(&self) -> Result<String> {
-        toml::to_string_pretty(self).context("配置无法序列化为 TOML")
+        let mut value = toml::Value::try_from(self).context("配置无法序列化为 TOML")?;
+        let defaults =
+            toml::Value::try_from(Self::default()).context("默认配置无法序列化为 TOML")?;
+        let task_defaults =
+            toml::Value::try_from(TaskConfig::default()).context("默认任务无法序列化为 TOML")?;
+        prune_defaults(&mut value, &defaults);
+        if let Some(tasks) = value.get_mut("tasks").and_then(toml::Value::as_array_mut) {
+            for task in tasks {
+                prune_defaults(task, &task_defaults);
+            }
+        }
+        remove_empty_tables(&mut value);
+        toml::to_string_pretty(&value).context("配置无法序列化为 TOML")
     }
+}
+
+/// Removes every table entry that equals the matching entry of `defaults` and
+/// recurses into the tables that differ.
+fn prune_defaults(value: &mut toml::Value, defaults: &toml::Value) {
+    let (Some(table), Some(default_table)) = (value.as_table_mut(), defaults.as_table()) else {
+        return;
+    };
+    table.retain(|key, entry| match default_table.get(key) {
+        Some(default) if default == entry => false,
+        Some(default) => {
+            prune_defaults(entry, default);
+            true
+        }
+        None => true,
+    });
+}
+
+/// A section whose every key was pruned would otherwise be written as an
+/// empty `[section]` header. Returns whether `value` is such a table; arrays
+/// and scalars are always kept.
+fn remove_empty_tables(value: &mut toml::Value) -> bool {
+    let Some(table) = value.as_table_mut() else {
+        return false;
+    };
+    table.retain(|_, entry| !remove_empty_tables(entry));
+    table.is_empty()
 }
 
 fn normalise_source(source_type: SourceType, source: &str) -> String {
@@ -742,29 +907,29 @@ fn normalise_list(values: &[String]) -> Vec<String> {
     output
 }
 
-fn validate_source(source_type: SourceType, source: &str) -> Result<()> {
+fn validate_source(source_type: SourceType, source: &str, l10n: &L10n) -> Result<()> {
     let source = source.trim();
     if source.is_empty() {
-        return Err(anyhow!("来源标识不能为空"));
+        return Err(anyhow!("{}", l10n.tr("config.source_empty")));
     }
     match source_type {
-        SourceType::Github => validate_repo(source),
+        SourceType::Github => validate_repo(source, l10n),
         SourceType::Modrinth => {
             if source.chars().any(char::is_whitespace) || source.contains('/') {
-                return Err(anyhow!("Modrinth 项目标识应为 slug 或 project ID"));
+                return Err(anyhow!("{}", l10n.tr("config.source_modrinth")));
             }
             Ok(())
         }
         SourceType::Curseforge => {
             source
                 .parse::<u64>()
-                .map_err(|_| anyhow!("CurseForge 项目 ID 必须是数字"))?;
+                .map_err(|_| anyhow!("{}", l10n.tr("config.source_curseforge")))?;
             Ok(())
         }
         SourceType::Spigot => {
             source
                 .parse::<u64>()
-                .map_err(|_| anyhow!("Spigot 资源 ID 必须是数字"))?;
+                .map_err(|_| anyhow!("{}", l10n.tr("config.source_spigot")))?;
             Ok(())
         }
     }
@@ -785,15 +950,15 @@ fn normalise_repo(repo: &str) -> String {
     value
 }
 
-fn validate_repo(repo: &str) -> Result<()> {
+fn validate_repo(repo: &str, l10n: &L10n) -> Result<()> {
     let mut parts = repo.split('/');
     let owner = parts.next().unwrap_or_default();
     let name = parts.next().unwrap_or_default();
     if owner.is_empty() || name.is_empty() || parts.next().is_some() {
-        return Err(anyhow!("应为 owner/repo 格式"));
+        return Err(anyhow!("{}", l10n.tr("config.repo_format")));
     }
     if owner.chars().any(char::is_whitespace) || name.chars().any(char::is_whitespace) {
-        return Err(anyhow!("仓库名不能包含空白字符"));
+        return Err(anyhow!("{}", l10n.tr("config.repo_whitespace")));
     }
     Ok(())
 }
@@ -885,7 +1050,7 @@ restart = true
                 config.normalize();
                 assert_eq!(config.tasks[0].source, "Owner/Repo");
                 assert_eq!(config.tasks[0].source_type, SourceType::Github);
-                assert!(config.validate().is_ok());
+                assert!(config.validate(&L10n::default()).is_ok());
             }
             Err(error) => assert!(false, "legacy config parse failed: {error}"),
         }
@@ -895,26 +1060,81 @@ restart = true
     fn sso_configuration_detects_placeholders_and_missing_fields() {
         let mut sso = SsoConfig::default();
         assert!(!sso.is_configured());
-        assert!(sso.missing_fields().contains(&"enabled"));
+        assert!(sso.missing_fields().contains(&"endpoint"));
+        assert!(sso.missing_fields().contains(&"roles"));
 
-        sso = SsoConfig {
-            enabled: true,
-            protocol: "oauth2".to_string(),
-            authorize_url: "https://id.example.org/authorize".to_string(),
-            token_url: "https://id.example.org/token".to_string(),
-            userinfo_url: "https://id.example.org/userinfo".to_string(),
-            logout_url: "https://id.example.org/logout".to_string(),
-            client_id: "client-id".to_string(),
-            client_secret: "client-secret".to_string(),
-            redirect_uri: "https://app.example.org/auth/callback".to_string(),
-            scope: "openid profile".to_string(),
-            session_ttl_seconds: 3600,
-        };
-        assert!(sso.is_configured());
+        sso.endpoint = "https://casdoor.example.com".to_string();
+        sso.client_id = "client-id".to_string();
+        sso.client_secret = "client-secret".to_string();
+        sso.redirect_uri = "https://app.example.org/auth/callback".to_string();
+        // Without any role mapping nobody could sign in, so it counts as missing.
+        assert!(!sso.is_configured());
+        assert!(sso.missing_fields().contains(&"endpoint"));
+        assert!(sso.missing_fields().contains(&"roles"));
+
+        sso.endpoint = "https://sso.example.org/".to_string();
+        sso.viewer_roles = vec![" mcsm-viewer ".to_string()];
+        sso = sso.normalized();
+        assert!(sso.is_configured(), "{:?}", sso.missing_fields());
+        assert_eq!(sso.endpoint, "https://sso.example.org");
+        assert_eq!(sso.viewer_roles, vec!["mcsm-viewer".to_string()]);
 
         sso.client_id = "YOUR_CLIENT_ID".to_string();
         assert!(!sso.is_configured());
         assert!(sso.missing_fields().contains(&"client_id"));
+        sso.client_id = "client-id".to_string();
+        sso.redirect_uri = "ftp://app.example.org/auth/callback".to_string();
+        assert!(sso.missing_fields().contains(&"redirect_uri"));
+    }
+
+    #[test]
+    fn sso_idle_timeout_and_post_logout_uri_are_normalised() {
+        let mut sso = SsoConfig {
+            redirect_uri: "https://app.example.org/auth/callback?x=1#frag".to_string(),
+            idle_timeout_seconds: 10,
+            session_ttl_seconds: 5,
+            ..SsoConfig::default()
+        };
+        sso = sso.normalized();
+        assert_eq!(sso.idle_timeout_seconds, 60);
+        assert_eq!(sso.session_ttl_seconds, 60);
+        assert_eq!(
+            sso.effective_post_logout_redirect_uri(),
+            "https://app.example.org/auth/logged-out"
+        );
+
+        sso.post_logout_redirect_uri = "https://app.example.org/bye".to_string();
+        assert_eq!(
+            sso.effective_post_logout_redirect_uri(),
+            "https://app.example.org/bye"
+        );
+
+        sso.idle_timeout_seconds = 0;
+        assert_eq!(sso.normalized().idle_timeout_seconds, 0);
+    }
+
+    #[test]
+    fn sso_partial_config_gets_defaults_and_deduplicated_roles() {
+        let raw = r#"
+[sso]
+endpoint = "https://sso.example.org"
+admin_roles = ["org/mcsm-admin", "mcsm-admin", "Org/MCsm-admin"]
+"#;
+        let mut config: Config = toml::from_str(raw)
+            .unwrap_or_else(|error| panic!("sso defaults parse failed: {error}"));
+        config.normalize();
+        assert_eq!(config.sso.scope, "openid profile email");
+        assert_eq!(config.sso.idle_timeout_seconds, 1800);
+        assert!(config.sso.idle_logout_from_casdoor);
+        // "org/mcsm-admin" and the bare "mcsm-admin" are distinct entries;
+        // the differently-cased duplicate is dropped.
+        assert_eq!(config.sso.admin_roles.len(), 2);
+        let lists = config.sso.role_lists();
+        assert_eq!(lists[0].0, Role::Admin);
+        assert_eq!(lists[1].0, Role::Operator);
+        assert_eq!(lists[2].0, Role::Viewer);
+        assert!(Role::Operator.can_write());
+        assert!(!Role::Viewer.can_write());
     }
 
     #[test]
@@ -930,5 +1150,71 @@ restart = true
         };
         config.normalize();
         assert_eq!(config.tasks[0].id, "task");
+    }
+
+    #[test]
+    fn written_config_keeps_only_what_differs_from_the_defaults() {
+        let mut config = Config::default();
+        config.mcsm.api_key = "secret".to_string();
+        config.mcsm.daemon_scheme = Some("http".to_string());
+        config.github.token = "ghp_token".to_string();
+        config.sso.endpoint = "https://sso.example.org".to_string();
+        config.tasks = vec![TaskConfig {
+            name: "Core".to_string(),
+            source: "Owner/Repo".to_string(),
+            asset_regex: r"^core-.*\.jar$".to_string(),
+            mcsm_daemon_id: "daemon".to_string(),
+            mcsm_instance_uuid: "instance".to_string(),
+            mcsm_target_path: "/server.jar".to_string(),
+            ..TaskConfig::default()
+        }];
+        config.normalize();
+
+        let written = config.to_toml().expect("toml");
+        assert!(written.contains("api_key = \"secret\""));
+        assert!(written.contains("daemon_scheme = \"http\""));
+        assert!(written.contains("token = \"ghp_token\""));
+        assert!(written.contains("endpoint = \"https://sso.example.org\""));
+        assert!(written.contains("[[tasks]]"));
+        assert!(written.contains("mcsm_target_path = \"/server.jar\""));
+        // Values equal to their defaults, and the sections left empty by that,
+        // are not written.
+        for absent in [
+            "timeout_secs",
+            "base_url",
+            "api_base",
+            "user_agent",
+            "[providers]",
+            "session_ttl_seconds",
+            "idle_timeout_seconds",
+            "include_prerelease",
+            "game_versions",
+            "loaders",
+            "cleanup_old",
+        ] {
+            assert!(
+                !written.contains(absent),
+                "{absent} should be pruned:\n{written}"
+            );
+        }
+
+        // Reading the file back yields the same configuration.
+        let reloaded = Config::parse(&written, &L10n::default()).expect("round trip");
+        assert_eq!(reloaded.to_toml().unwrap(), written);
+        assert_eq!(reloaded.mcsm.daemon_scheme.as_deref(), Some("http"));
+        assert_eq!(reloaded.github.user_agent, user_agent());
+    }
+
+    #[test]
+    fn the_sample_configuration_ships_valid() {
+        let raw = include_str!("../config.toml");
+        let mut config: Config = toml::from_str(raw).expect("sample config parses");
+        config.normalize();
+        config
+            .validate(&L10n::default())
+            .expect("sample config validates");
+        // The sample deliberately keeps SSO unfilled, so the dashboard stays
+        // locked until the operator edits it.
+        assert!(!config.sso.is_configured());
     }
 }

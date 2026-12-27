@@ -5,17 +5,20 @@
 //! operations for the same task with a per-task async mutex.
 
 use crate::config::{RestartMode, TaskConfig};
-use crate::logs::now_ms;
+use crate::i18n::{LocalizeErr, Text};
+use crate::logs::{now_ms, LogBus};
 use crate::mcsm::types::UploadOutcome;
 use crate::mcsm::{McsmClient, McsmEvent, McsmEventKind, McsmEventSink};
 use crate::sources::ResolvedArtifact;
 use crate::state::{AppState, DownloadProgress, TaskPhase};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
+use tracing::Level;
 
 pub struct Engine {
     state: Arc<AppState>,
@@ -26,6 +29,75 @@ struct FlagGuard<'a>(&'a AtomicBool);
 impl Drop for FlagGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Marks a task as no longer busy if it is still busy when dropped. This runs
+/// on a panic and on cancellation during shutdown as well, so a task can never
+/// remain stuck in a busy phase that every later run would skip.
+struct BusyGuard<'a> {
+    state: &'a AppState,
+    id: &'a str,
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        if !self.state.is_task_busy(self.id) {
+            return;
+        }
+        let detail = Text::new("task.error.interrupted", &[]);
+        self.state.update_runtime(self.id, |runtime| {
+            runtime.phase = TaskPhase::Error;
+            runtime.last_error = Some(detail.clone());
+            runtime.progress = None;
+            runtime.fail_active_step(detail);
+        });
+    }
+}
+
+/// Runs `future` on its own task and logs a panic instead of letting it
+/// unwind into (and thereby end) a scheduler loop.
+async fn run_isolated(
+    logs: &LogBus,
+    worker: Text,
+    future: impl Future<Output = ()> + Send + 'static,
+) {
+    match tokio::spawn(future).await {
+        Ok(()) => {}
+        Err(error) if error.is_panic() => logs.emit(
+            Level::ERROR,
+            module_path!(),
+            None,
+            Text::new(
+                "log.engine.worker_panicked",
+                &[
+                    ("worker", worker.clone().into()),
+                    ("detail", panic_message(error.into_panic()).into()),
+                ],
+            ),
+        ),
+        Err(error) => logs.emit(
+            Level::ERROR,
+            module_path!(),
+            None,
+            Text::new(
+                "log.engine.worker_cancelled",
+                &[
+                    ("worker", worker.into()),
+                    ("error", error.to_string().into()),
+                ],
+            ),
+        ),
+    }
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "未知 panic".to_string()
     }
 }
 
@@ -49,10 +121,35 @@ impl Engine {
     pub fn spawn_restart_scheduler(self: &Arc<Self>) {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
-            tracing::info!("统一重启调度器已启动");
+            engine.state.logs.emit(
+                Level::INFO,
+                module_path!(),
+                None,
+                Text::new("log.engine.restart_scheduler_started", &[]),
+            );
             loop {
-                sleep(Duration::from_secs(2)).await;
-                engine.process_due_restarts().await;
+                tokio::select! {
+                    _ = sleep(Duration::from_secs(2)) => {
+                        let worker = Arc::clone(&engine);
+                        run_isolated(
+                            &engine.state.logs,
+                            Text::new("worker.restart_scheduler", &[]),
+                            async move {
+                                worker.process_due_restarts().await;
+                            },
+                        )
+                        .await;
+                    }
+                    _ = engine.state.wait_for_shutdown() => {
+                        engine.state.logs.emit(
+                            Level::INFO,
+                            module_path!(),
+                            None,
+                            Text::new("log.engine.restart_scheduler_stopped", &[]),
+                        );
+                        break;
+                    }
+                }
             }
         });
     }
@@ -64,7 +161,12 @@ impl Engine {
             let state = Arc::clone(&engine.state);
             let mut config_rx = state.config_changed();
             let mut first_run = true;
-            tracing::info!("后台轮询调度器已启动");
+            state.logs.emit(
+                Level::INFO,
+                module_path!(),
+                None,
+                Text::new("log.engine.scheduler_started", &[]),
+            );
             loop {
                 let config = state.config_snapshot();
                 let interval = Duration::from_secs(config.server.poll_interval_secs.max(30));
@@ -75,23 +177,55 @@ impl Engine {
                 };
                 *state.next_check_at.write() =
                     Some(now_ms().saturating_add(sleep_for.as_millis() as u64));
-                tracing::debug!(
-                    seconds = sleep_for.as_secs(),
-                    "调度器进入等待，下一次自动检查已排期"
+                state.logs.emit(
+                    Level::DEBUG,
+                    module_path!(),
+                    None,
+                    Text::new(
+                        "log.engine.scheduler_waiting",
+                        &[("seconds", sleep_for.as_secs().to_string().into())],
+                    ),
                 );
 
                 tokio::select! {
                     _ = sleep(sleep_for) => {
                         first_run = false;
-                        engine.run_all_checks().await;
+                        let worker = Arc::clone(&engine);
+                        run_isolated(
+                            &state.logs,
+                            Text::new("worker.check_all", &[]),
+                            async move {
+                                worker.run_all_checks().await;
+                            },
+                        )
+                        .await;
                     }
                     result = config_rx.changed() => {
                         if result.is_err() {
-                            tracing::warn!("配置监听通道已关闭，调度器停止");
+                            state.logs.emit(
+                                Level::WARN,
+                                module_path!(),
+                                None,
+                                Text::new("log.engine.scheduler_config_closed", &[]),
+                            );
                             break;
                         }
                         first_run = false;
-                        tracing::info!("配置已热更新，轮询计时器已重置");
+                        state.logs.emit(
+                            Level::INFO,
+                            module_path!(),
+                            None,
+                            Text::new("log.engine.scheduler_reset", &[]),
+                        );
+                    }
+                    _ = state.wait_for_shutdown() => {
+                        state.logs.emit(
+                            Level::INFO,
+                            module_path!(),
+                            None,
+                            Text::new("log.engine.scheduler_stopped", &[]),
+                        );
+                        break;
                     }
                 }
             }
@@ -124,7 +258,12 @@ impl Engine {
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
-            tracing::warn!("全局检查已在进行中，本次调度跳过");
+            self.state.logs.emit(
+                Level::WARN,
+                module_path!(),
+                None,
+                Text::new("log.engine.check_all_skipped", &[]),
+            );
             return;
         }
         let _guard = FlagGuard(&self.state.check_all_active);
@@ -134,7 +273,12 @@ impl Engine {
     async fn run_all_checks_inner(&self) {
         let started = Instant::now();
         *self.state.last_check_at.write() = Some(now_ms());
-        tracing::info!("开始全局版本检查");
+        self.state.logs.emit(
+            Level::INFO,
+            module_path!(),
+            None,
+            Text::new("log.engine.check_all_started", &[]),
+        );
         let tasks: Vec<TaskConfig> = self
             .state
             .config_snapshot()
@@ -144,20 +288,40 @@ impl Engine {
             .collect();
         for task in tasks {
             if self.state.is_task_busy(&task.id) {
-                tracing::warn!(task_id = %task.id, "任务正在执行，跳过本轮自动检查");
+                self.state.logs.emit(
+                    Level::WARN,
+                    module_path!(),
+                    Some(&task.id),
+                    Text::new(
+                        "log.engine.auto_check_skipped_busy",
+                        &[("task", task.name.clone().into())],
+                    ),
+                );
                 continue;
             }
             if let Err(error) = self.run_task(&task.id, false).await {
-                tracing::warn!(
-                    task_id = %task.id,
-                    error = %format!("{error:#}"),
-                    "自动检查失败"
+                self.state.logs.emit(
+                    Level::WARN,
+                    module_path!(),
+                    Some(&task.id),
+                    Text::new(
+                        "log.engine.auto_check_failed",
+                        &[
+                            ("task", task.name.clone().into()),
+                            ("error", Text::from_error(&error).into()),
+                        ],
+                    ),
                 );
             }
         }
-        tracing::info!(
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "全局版本检查完成"
+        self.state.logs.emit(
+            Level::INFO,
+            module_path!(),
+            None,
+            Text::new(
+                "log.engine.check_all_done",
+                &[("elapsed", started.elapsed().as_millis().to_string().into())],
+            ),
         );
     }
 
@@ -200,19 +364,43 @@ impl Engine {
         restart_mode: RestartMode,
     ) {
         let started = Instant::now();
-        tracing::info!(tasks = task_ids.len(), "批量部署开始");
+        self.state.logs.emit(
+            Level::INFO,
+            module_path!(),
+            None,
+            Text::new(
+                "log.engine.batch_started",
+                &[("count", task_ids.len().to_string().into())],
+            ),
+        );
         let mut affected: BTreeMap<(String, String), (String, Vec<String>, Vec<String>)> =
             BTreeMap::new();
         let mut succeeded = 0_usize;
         let mut failed = 0_usize;
         for task_id in &task_ids {
             let Some(task) = self.state.task_config(task_id) else {
-                tracing::warn!(task_id = %task_id, "批量部署跳过不存在的任务");
+                self.state.logs.emit(
+                    Level::WARN,
+                    module_path!(),
+                    Some(task_id),
+                    Text::new(
+                        "log.engine.batch_skip_missing",
+                        &[("task", task_id.clone().into())],
+                    ),
+                );
                 failed = failed.saturating_add(1);
                 continue;
             };
             if !task.enabled {
-                tracing::warn!(task_id = %task_id, "批量部署跳过已停用任务");
+                self.state.logs.emit(
+                    Level::WARN,
+                    module_path!(),
+                    Some(task_id),
+                    Text::new(
+                        "log.engine.batch_skip_disabled",
+                        &[("task", task.name.clone().into())],
+                    ),
+                );
                 continue;
             }
             match self.run_task_with_options(task_id, true, true).await {
@@ -227,10 +415,17 @@ impl Engine {
                 }
                 Err(error) => {
                     failed = failed.saturating_add(1);
-                    tracing::error!(
-                        task_id = %task_id,
-                        error = %format!("{error:#}"),
-                        "批量部署中的任务失败"
+                    self.state.logs.emit(
+                        Level::ERROR,
+                        module_path!(),
+                        Some(task_id),
+                        Text::new(
+                            "log.engine.batch_task_failed",
+                            &[
+                                ("task", task.name.clone().into()),
+                                ("error", Text::from_error(&error).into()),
+                            ],
+                        ),
                     );
                 }
             }
@@ -239,15 +434,23 @@ impl Engine {
         if let Some(requested_at) = restart_at {
             let effective_at = requested_at.max(now_ms().saturating_add(5_000));
             if effective_at > requested_at {
-                tracing::warn!(
-                    requested_at,
-                    effective_at,
-                    "批量部署结束时已接近/超过计划重启时间，重启时间顺延 5 秒"
+                self.state.logs.emit(
+                    Level::WARN,
+                    module_path!(),
+                    None,
+                    Text::new(
+                        "log.engine.batch_restart_delayed",
+                        &[
+                            ("requested", requested_at.to_string().into()),
+                            ("effective", effective_at.to_string().into()),
+                        ],
+                    ),
                 );
             }
             for ((daemon_id, instance_uuid), (label, ids, names)) in affected {
+                // A language-neutral label: "FirstTask +2".
                 let label = if names.len() > 1 {
-                    format!("{} 等 {} 个任务", names[0], names.len())
+                    format!("{} +{}", names[0], names.len() - 1)
                 } else {
                     label
                 };
@@ -261,28 +464,61 @@ impl Engine {
                     names,
                 ) {
                     Ok(restart) => {
-                        tracing::info!(
-                            restart_id = %restart.id,
-                            instance = %instance_uuid,
-                            at = effective_at,
-                            "批量部署完成，已登记统一重启"
+                        self.state.logs.emit(
+                            Level::INFO,
+                            module_path!(),
+                            None,
+                            Text::new(
+                                "log.engine.batch_restart_scheduled",
+                                &[
+                                    ("restart_id", restart.id.clone().into()),
+                                    ("instance", instance_uuid.clone().into()),
+                                    ("at", effective_at.to_string().into()),
+                                ],
+                            ),
                         );
                     }
                     Err(error) => {
-                        tracing::error!(error = %error, "登记统一重启失败");
+                        self.state.logs.emit(
+                            Level::ERROR,
+                            module_path!(),
+                            None,
+                            Text::new(
+                                "log.engine.batch_restart_schedule_failed",
+                                &[
+                                    ("instance", instance_uuid.clone().into()),
+                                    ("error", Text::from_error(&error).into()),
+                                ],
+                            ),
+                        );
                     }
                 }
             }
             if let Err(error) = self.state.persist().await {
-                tracing::warn!(error = %error, "统一重启计划持久化失败");
+                self.state.logs.emit(
+                    Level::WARN,
+                    module_path!(),
+                    None,
+                    Text::new(
+                        "log.engine.restart_persist_failed",
+                        &[("error", Text::from_error(&error).into())],
+                    ),
+                );
             }
         }
 
-        tracing::info!(
-            succeeded,
-            failed,
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "批量部署结束"
+        self.state.logs.emit(
+            Level::INFO,
+            module_path!(),
+            None,
+            Text::new(
+                "log.engine.batch_done",
+                &[
+                    ("succeeded", succeeded.to_string().into()),
+                    ("failed", failed.to_string().into()),
+                    ("elapsed", started.elapsed().as_millis().to_string().into()),
+                ],
+            ),
         );
     }
 
@@ -296,24 +532,41 @@ impl Engine {
             Ok(client) => client,
             Err(error) => {
                 for restart in &due {
-                    tracing::error!(
-                        restart_id = %restart.id,
-                        error = %error,
-                        "统一重启失败：MCSM 客户端初始化失败"
+                    let detail = Text::new(
+                        "err.restart.client_init_failed",
+                        &[("error", error.to_text().into())],
                     );
-                    self.state
-                        .finish_restart(&restart.id, Some(format!("{error:#}")));
+                    self.state.logs.emit(
+                        Level::ERROR,
+                        module_path!(),
+                        None,
+                        Text::new(
+                            "log.engine.restart_client_init_failed",
+                            &[
+                                ("restart_id", restart.id.clone().into()),
+                                ("error", detail.clone().into()),
+                            ],
+                        ),
+                    );
+                    self.state.finish_restart(&restart.id, Some(detail));
                 }
                 let _ = self.state.persist().await;
                 return;
             }
         };
         for restart in due {
-            tracing::info!(
-                restart_id = %restart.id,
-                instance = %restart.instance_uuid,
-                mode = restart.restart_mode.as_str(),
-                "执行统一重启"
+            self.state.logs.emit(
+                Level::INFO,
+                module_path!(),
+                None,
+                Text::new(
+                    "log.engine.restart_executing",
+                    &[
+                        ("restart_id", restart.id.clone().into()),
+                        ("instance", restart.instance_uuid.clone().into()),
+                        ("mode", restart.restart_mode.as_str().into()),
+                    ],
+                ),
             );
             match mcsm
                 .restart_instance_by(
@@ -324,22 +577,46 @@ impl Engine {
                 .await
             {
                 Ok(()) => {
-                    tracing::info!(restart_id = %restart.id, "统一重启指令已发送");
+                    self.state.logs.emit(
+                        Level::INFO,
+                        module_path!(),
+                        None,
+                        Text::new(
+                            "log.engine.restart_sent",
+                            &[("restart_id", restart.id.clone().into())],
+                        ),
+                    );
                     self.state.finish_restart(&restart.id, None);
                 }
                 Err(error) => {
-                    tracing::error!(
-                        restart_id = %restart.id,
-                        error = %format!("{error:#}"),
-                        "统一重启失败"
+                    let detail =
+                        Text::new("err.restart.failed", &[("error", error.to_text().into())]);
+                    self.state.logs.emit(
+                        Level::ERROR,
+                        module_path!(),
+                        None,
+                        Text::new(
+                            "log.engine.restart_failed",
+                            &[
+                                ("restart_id", restart.id.clone().into()),
+                                ("error", detail.clone().into()),
+                            ],
+                        ),
                     );
-                    self.state
-                        .finish_restart(&restart.id, Some(format!("{error:#}")));
+                    self.state.finish_restart(&restart.id, Some(detail));
                 }
             }
         }
         if let Err(error) = self.state.persist().await {
-            tracing::warn!(error = %error, "统一重启状态持久化失败");
+            self.state.logs.emit(
+                Level::WARN,
+                module_path!(),
+                None,
+                Text::new(
+                    "log.engine.restart_state_persist_failed",
+                    &[("error", Text::from_error(&error).into())],
+                ),
+            );
         }
     }
 
@@ -351,35 +628,50 @@ impl Engine {
         deploy: bool,
         suppress_restart: bool,
     ) -> Result<()> {
-        let task = self
-            .state
-            .task_config(id)
-            .ok_or_else(|| anyhow!("任务不存在: {id}"))?;
+        let task = self.state.task_config(id).ok_or_else(|| {
+            anyhow!(Text::new(
+                "err.task.not_found",
+                &[("id", id.to_string().into())],
+            ))
+        })?;
         if !task.enabled {
             self.state.update_runtime(id, |runtime| {
                 runtime.phase = TaskPhase::Disabled;
             });
-            bail!("任务「{}」已被停用", task.name);
+            bail!(Text::new(
+                "err.task.disabled",
+                &[("name", task.name.clone().into())]
+            ));
         }
         let lock = self.state.task_lock(id);
-        let _guard = lock
-            .try_lock()
-            .map_err(|_| anyhow!("任务「{}」正在执行其他操作", task.name))?;
+        let _guard = lock.try_lock().map_err(|_| {
+            anyhow!(Text::new(
+                "err.task.busy",
+                &[("name", task.name.clone().into())],
+            ))
+        })?;
+        let _busy = BusyGuard {
+            state: &self.state,
+            id,
+        };
 
         let result = self.execute_task(&task, deploy, suppress_restart).await;
         if let Err(error) = &result {
-            let detail = format!("{error:#}");
+            let detail = Text::from_error(error);
             self.state.update_runtime(id, |runtime| {
                 runtime.phase = TaskPhase::Error;
                 runtime.last_error = Some(detail.clone());
                 runtime.progress = None;
                 runtime.fail_active_step(detail.clone());
             });
-            tracing::error!(
-                task_id = %id,
-                task = %task.name,
-                error = %detail,
-                "任务执行失败"
+            self.state.logs.emit(
+                Level::ERROR,
+                module_path!(),
+                Some(id),
+                Text::new(
+                    "log.engine.task_failed",
+                    &[("task", task.name.clone().into()), ("error", detail.into())],
+                ),
             );
         }
         result
@@ -401,27 +693,14 @@ impl Engine {
                 }
                 McsmEventKind::Info => runtime.current_detail = Some(detail.clone()),
             });
-            match event.kind {
-                McsmEventKind::Failed => tracing::error!(
-                    task_id = %id,
-                    step = event.step,
-                    "{}",
-                    event.message
-                ),
-                McsmEventKind::Retry => tracing::warn!(
-                    task_id = %id,
-                    step = event.step,
-                    attempt = event.attempt,
-                    "{}",
-                    event.message
-                ),
-                _ => tracing::info!(
-                    task_id = %id,
-                    step = event.step,
-                    "{}",
-                    event.message
-                ),
-            }
+            let level = match event.kind {
+                McsmEventKind::Failed => Level::ERROR,
+                McsmEventKind::Retry => Level::WARN,
+                _ => Level::INFO,
+            };
+            state
+                .logs
+                .emit(level, module_path!(), Some(&id), event.message);
         })
     }
 
@@ -439,14 +718,20 @@ impl Engine {
             runtime.progress = None;
             runtime.sha256 = None;
             runtime.prepare_steps();
-            runtime.start_step("check", "正在解析版本来源");
+            runtime.start_step("check", Text::new("step.check.running", &[]));
         });
-        tracing::info!(
-            task_id = %task.id,
-            provider = task.source_type.label(),
-            source = task.source_id(),
-            deploy,
-            "开始检查版本来源"
+        self.state.logs.emit(
+            Level::INFO,
+            module_path!(),
+            Some(&task.id),
+            Text::new(
+                "log.task.checking_source",
+                &[
+                    ("task", task.name.clone().into()),
+                    ("provider", task.source_type.label().into()),
+                    ("source", task.source_id().into()),
+                ],
+            ),
         );
 
         let artifact = self
@@ -454,21 +739,27 @@ impl Engine {
             .sources
             .resolve(task, &config)
             .await
-            .with_context(|| {
-                format!(
-                    "解析 {} 来源「{}」失败",
-                    task.source_type.label(),
-                    task.source_id()
-                )
-            })?;
+            .context_text(
+                "err.engine.resolve_source",
+                &[
+                    ("provider", task.source_type.label().into()),
+                    ("source", task.source_id().into()),
+                ],
+            )?;
         let latest_version = artifact.version.clone();
         let latest_asset = artifact.asset_name.clone();
-        let update_available = self
-            .state
-            .runtime_snapshot(&task.id)
-            .and_then(|runtime| runtime.current_version)
-            .as_deref()
-            != Some(latest_version.as_str());
+        let latest_key = artifact.version_key.clone();
+        let previous = self.state.runtime_snapshot(&task.id);
+        // The provider's identity of the file decides whether this is new.
+        // State recorded before that key existed falls back to comparing the
+        // display strings, so upgrading does not flag every task as outdated.
+        let update_available = match previous {
+            Some(runtime) if runtime.version_key.is_some() => {
+                runtime.version_key.as_deref() != Some(latest_key.as_str())
+            }
+            Some(runtime) => runtime.current_version.as_deref() != Some(latest_version.as_str()),
+            None => true,
+        };
 
         self.state.update_runtime(&task.id, |runtime| {
             runtime.latest_version = Some(latest_version.clone());
@@ -483,17 +774,30 @@ impl Engine {
             runtime.last_error = None;
             runtime.finish_step(
                 "check",
-                format!("已解析 {} · {}", latest_version, latest_asset),
+                Text::new(
+                    "step.check.done",
+                    &[
+                        ("version", latest_version.clone().into()),
+                        ("asset", latest_asset.clone().into()),
+                    ],
+                ),
             );
         });
-        tracing::info!(
-            task_id = %task.id,
-            provider = task.source_type.label(),
-            version = %latest_version,
-            asset = %latest_asset,
-            from_cache = artifact.from_cache,
-            update_available,
-            "版本检查完成"
+        self.state.logs.emit(
+            Level::INFO,
+            module_path!(),
+            Some(&task.id),
+            Text::new(
+                "log.task.version_checked",
+                &[
+                    ("task", task.name.clone().into()),
+                    ("provider", task.source_type.label().into()),
+                    ("version", latest_version.clone().into()),
+                    ("asset", latest_asset.clone().into()),
+                    ("cached", artifact.from_cache.to_string().into()),
+                    ("update", update_available.to_string().into()),
+                ],
+            ),
         );
 
         if !deploy {
@@ -508,18 +812,25 @@ impl Engine {
         }
 
         let mcsm = McsmClient::new(&config.mcsm)
-            .context("MCSM 客户端初始化失败")?
-            .with_events(self.mcsm_event_sink(&task.id));
+            .context_text("err.engine.mcsm_init", &[])?
+            .with_events(self.mcsm_event_sink(&task.id))
+            .with_logs(Arc::clone(&self.state.logs));
         let temp_dir = tempfile::Builder::new()
             .prefix("mcsm-auto-deployer-")
             .tempdir()
-            .context("无法创建下载临时目录")?;
+            .context_text("err.engine.temp_dir", &[])?;
         let download_path = temp_dir.path().join("asset.bin");
         let artifact_for_download = artifact.clone();
 
         self.state.update_runtime(&task.id, |runtime| {
             runtime.phase = TaskPhase::Downloading;
-            runtime.start_step("download", format!("正在下载 {}", artifact.asset_name));
+            runtime.start_step(
+                "download",
+                Text::new(
+                    "step.download.running",
+                    &[("asset", artifact.asset_name.clone().into())],
+                ),
+            );
             runtime.progress = Some(DownloadProgress {
                 downloaded: 0,
                 total: if artifact.size > 0 {
@@ -530,12 +841,19 @@ impl Engine {
                 percent: 0.0,
             });
         });
-        tracing::info!(
-            task_id = %task.id,
-            provider = task.source_type.label(),
-            asset = %artifact.asset_name,
-            bytes = artifact.size,
-            "开始流式下载资产"
+        self.state.logs.emit(
+            Level::INFO,
+            module_path!(),
+            Some(&task.id),
+            Text::new(
+                "log.task.download_start",
+                &[
+                    ("task", task.name.clone().into()),
+                    ("provider", task.source_type.label().into()),
+                    ("asset", artifact.asset_name.clone().into()),
+                    ("bytes", artifact.size.to_string().into()),
+                ],
+            ),
         );
 
         let state = Arc::clone(&self.state);
@@ -570,15 +888,18 @@ impl Engine {
                 },
             )
             .await
-            .context("下载资产失败")?;
+            .context_text("err.task.download_failed", &[])?;
 
         self.state.update_runtime(&task.id, |runtime| {
             runtime.phase = TaskPhase::Verifying;
             runtime.finish_step(
                 "download",
-                format!("下载完成 · {}", format_bytes(download.bytes)),
+                Text::new(
+                    "step.download.done",
+                    &[("size", format_bytes(download.bytes).into())],
+                ),
             );
-            runtime.start_step("verify", "正在校验 SHA-256");
+            runtime.start_step("verify", Text::new("step.verify.running", &[]));
             runtime.progress = Some(DownloadProgress {
                 downloaded: download.bytes,
                 total: Some(download.bytes),
@@ -588,14 +909,34 @@ impl Engine {
         self.state.update_runtime(&task.id, |runtime| {
             runtime.finish_step(
                 "verify",
-                format!("SHA-256 校验通过 · {}", short_hash(&download.sha256)),
+                if download.verified {
+                    Text::new(
+                        "step.verify.passed",
+                        &[("hash", short_hash(&download.sha256).into())],
+                    )
+                } else {
+                    // Nothing was compared against; say so instead of
+                    // claiming a verification that never happened.
+                    Text::new(
+                        "step.verify.recorded",
+                        &[("hash", short_hash(&download.sha256).into())],
+                    )
+                },
             );
         });
-        tracing::info!(
-            task_id = %task.id,
-            bytes = download.bytes,
-            sha256 = %download.sha256,
-            "SHA-256 校验完成"
+        self.state.logs.emit(
+            Level::INFO,
+            module_path!(),
+            Some(&task.id),
+            Text::new(
+                "log.task.integrity_done",
+                &[
+                    ("task", task.name.clone().into()),
+                    ("bytes", download.bytes.to_string().into()),
+                    ("sha256", download.sha256.clone().into()),
+                    ("verified", download.verified.to_string().into()),
+                ],
+            ),
         );
 
         let target = McsmClient::resolve_target(task, &artifact.asset_name)?;
@@ -612,13 +953,13 @@ impl Engine {
 
         if url_candidate.is_none() {
             let reason = if threshold_bytes == 0 {
-                "URL 下载阈值已关闭"
+                Text::new("step.skip.url_download.disabled", &[])
             } else if artifact.url_download.is_none() {
-                "来源未提供可公开访问的下载 URL"
+                Text::new("step.skip.url_download.no_url", &[])
             } else if artifact.size == 0 {
-                "来源未提供文件大小，无法判断阈值"
+                Text::new("step.skip.url_download.no_size", &[])
             } else {
-                "文件小于 URL 下载阈值"
+                Text::new("step.skip.url_download.small", &[])
             };
             self.state.update_runtime(&task.id, |runtime| {
                 runtime.skip_step("url_download", reason);
@@ -631,7 +972,10 @@ impl Engine {
                 runtime.phase = TaskPhase::UrlDownloading;
                 runtime.start_step(
                     "url_download",
-                    format!("文件 {}，使用 Daemon URL 下载", format_bytes(artifact.size)),
+                    Text::new(
+                        "step.url_download.running",
+                        &[("size", format_bytes(artifact.size).into())],
+                    ),
                 );
                 runtime.progress = Some(DownloadProgress {
                     downloaded: 0,
@@ -639,13 +983,22 @@ impl Engine {
                     percent: 0.0,
                 });
             });
-            tracing::info!(
-                task_id = %task.id,
-                bytes = artifact.size,
-                threshold_mb = config.mcsm.url_download_threshold_mb,
-                target = %target.final_path,
-                source_url = %url,
-                "文件达到 URL 下载阈值，交给 MCSM Daemon 自行下载"
+            self.state.logs.emit(
+                Level::INFO,
+                module_path!(),
+                Some(&task.id),
+                Text::new(
+                    "log.task.url_download_threshold",
+                    &[
+                        ("task", task.name.clone().into()),
+                        ("size", format_bytes(artifact.size).into()),
+                        (
+                            "threshold",
+                            config.mcsm.url_download_threshold_mb.to_string().into(),
+                        ),
+                        ("target", target.final_path.clone().into()),
+                    ],
+                ),
             );
             let state = Arc::clone(&self.state);
             let task_id = task.id.clone();
@@ -677,39 +1030,65 @@ impl Engine {
                         runtime.phase = TaskPhase::Uploading;
                         runtime.finish_step(
                             "url_download",
-                            format!("URL 下载完成 · {}", format_bytes(bytes)),
+                            Text::new(
+                                "step.url_download.done",
+                                &[("size", format_bytes(bytes).into())],
+                            ),
                         );
-                        runtime.skip_step("credential", "URL 下载无需上传凭证");
-                        runtime.skip_step("daemon_upload", "已由 Daemon 直接下载，无需直传");
-                        runtime.skip_step("rename", "URL 下载已直接写入目标路径");
+                        runtime.skip_step(
+                            "credential",
+                            Text::new("step.skip.credential.url_download", &[]),
+                        );
+                        runtime.skip_step(
+                            "daemon_upload",
+                            Text::new("step.skip.daemon_upload.url_download", &[]),
+                        );
+                        runtime
+                            .skip_step("rename", Text::new("step.skip.rename.url_download", &[]));
                         runtime.progress = Some(DownloadProgress {
                             downloaded: bytes,
                             total: Some(bytes),
                             percent: 100.0,
                         });
                     });
-                    tracing::info!(
-                        task_id = %task.id,
-                        bytes,
-                        final_path = %target.final_path,
-                        "MCSM URL 下载完成"
+                    self.state.logs.emit(
+                        Level::INFO,
+                        module_path!(),
+                        Some(&task.id),
+                        Text::new(
+                            "log.task.url_download_done",
+                            &[
+                                ("task", task.name.clone().into()),
+                                ("target", target.final_path.clone().into()),
+                                ("bytes", bytes.to_string().into()),
+                            ],
+                        ),
                     );
                     upload = Some(UploadOutcome {
-                        upload_dir: target.upload_dir.clone(),
                         uploaded_path: target.final_path.clone(),
                         final_path: target.final_path.clone(),
                         bytes,
                     });
                 }
                 Err(error) => {
+                    let failure = Text::new(
+                        "step.url_download.failed",
+                        &[("error", error.to_text().into())],
+                    );
                     self.state.update_runtime(&task.id, |runtime| {
-                        runtime
-                            .fail_step("url_download", format!("URL 下载失败，回退直传: {error}"));
+                        runtime.fail_step("url_download", failure);
                     });
-                    tracing::warn!(
-                        task_id = %task.id,
-                        error = %error,
-                        "MCSM URL 下载失败，回退到本地下载文件直传"
+                    self.state.logs.emit(
+                        Level::WARN,
+                        module_path!(),
+                        Some(&task.id),
+                        Text::new(
+                            "log.task.url_download_fallback",
+                            &[
+                                ("task", task.name.clone().into()),
+                                ("error", error.to_text().into()),
+                            ],
+                        ),
                     );
                 }
             }
@@ -718,32 +1097,59 @@ impl Engine {
         if upload.is_none() {
             self.state.update_runtime(&task.id, |runtime| {
                 runtime.phase = TaskPhase::Uploading;
-                runtime.start_step("credential", "准备申请上传凭证");
+                runtime.start_step("credential", Text::new("step.credential.running", &[]));
                 runtime.progress = None;
             });
-            tracing::info!(
-                task_id = %task.id,
-                target = %task.mcsm_target_path,
-                "开始上传到 MCSM 实例"
+            self.state.logs.emit(
+                Level::INFO,
+                module_path!(),
+                Some(&task.id),
+                Text::new(
+                    "log.task.upload_start",
+                    &[
+                        ("task", task.name.clone().into()),
+                        ("target", task.mcsm_target_path.clone().into()),
+                    ],
+                ),
             );
             let direct = mcsm
                 .upload_and_place(task, &download_path, &artifact.asset_name)
                 .await
-                .context("MCSM 上传流程失败")?;
+                .context_text("err.task.upload_failed", &[])?;
             upload = Some(direct);
         }
         let upload = match upload {
             Some(upload) => upload,
-            None => return Err(anyhow!("MCSM 没有返回上传结果")),
+            None => return Err(anyhow!(Text::new("err.task.no_upload_result", &[]))),
         };
-        tracing::info!(
-            task_id = %task.id,
-            bytes = upload.bytes,
-            upload_dir = %upload.upload_dir,
-            uploaded_path = %upload.uploaded_path,
-            final_path = %upload.final_path,
-            "文件上传完成"
+        self.state.logs.emit(
+            Level::INFO,
+            module_path!(),
+            Some(&task.id),
+            Text::new(
+                "log.task.upload_done",
+                &[
+                    ("task", task.name.clone().into()),
+                    ("bytes", upload.bytes.to_string().into()),
+                    ("path", upload.final_path.clone().into()),
+                ],
+            ),
         );
+
+        // The new version is in place from here on. Record it before cleanup
+        // and restart: if either of those fails the task must not forget the
+        // deployment, or every later run would download and upload the same
+        // file again and still fail at the same step.
+        self.record_deployment(
+            task,
+            &latest_version,
+            &latest_key,
+            &latest_asset,
+            &upload,
+            &download.sha256,
+            suppress_restart,
+        )
+        .await;
 
         // Delete old files only after the new artifact is safely on the
         // instance. A failed upload therefore leaves the previous version in
@@ -751,7 +1157,7 @@ impl Engine {
         if task.cleanup_old {
             self.state.update_runtime(&task.id, |runtime| {
                 runtime.phase = TaskPhase::Cleaning;
-                runtime.start_step("cleanup", "新文件已就位，正在清理旧文件");
+                runtime.start_step("cleanup", Text::new("step.cleanup.running", &[]));
                 runtime.progress = None;
             });
             let previous = self.state.runtime_snapshot(&task.id).unwrap_or_default();
@@ -762,103 +1168,156 @@ impl Engine {
                     join_posix(dir, asset)
                 })
             });
-            let deleted = self
+            match self
                 .cleanup_old_remote_files(&mcsm, task, &artifact, tracked.as_deref())
                 .await
-                .context("清理旧版远程文件失败")?;
-            self.state.update_runtime(&task.id, |runtime| {
-                if deleted.is_empty() {
-                    runtime.finish_step("cleanup", "没有需要清理的旧文件");
-                } else {
-                    runtime.finish_step("cleanup", format!("已删除 {} 个旧文件", deleted.len()));
+            {
+                Ok(deleted) => {
+                    self.state.update_runtime(&task.id, |runtime| {
+                        if deleted.is_empty() {
+                            runtime.finish_step("cleanup", Text::new("step.cleanup.none", &[]));
+                        } else {
+                            runtime.finish_step(
+                                "cleanup",
+                                Text::new(
+                                    "step.cleanup.deleted",
+                                    &[("count", deleted.len().to_string().into())],
+                                ),
+                            );
+                        }
+                    });
+                    self.state.logs.emit(
+                        Level::INFO,
+                        module_path!(),
+                        Some(&task.id),
+                        Text::new(
+                            "log.task.cleanup_done",
+                            &[
+                                ("task", task.name.clone().into()),
+                                ("count", deleted.len().to_string().into()),
+                            ],
+                        ),
+                    );
                 }
-            });
-            tracing::info!(
-                task_id = %task.id,
-                deleted = deleted.len(),
-                "旧版远程文件清理完成"
-            );
+                Err(error) => {
+                    let detail = Text::new(
+                        "step.cleanup.failed",
+                        &[("error", Text::from_error(&error).into())],
+                    );
+                    self.state.update_runtime(&task.id, |runtime| {
+                        runtime.fail_step("cleanup", detail.clone());
+                        runtime.last_error = Some(detail.clone());
+                    });
+                    self.state.logs.emit(
+                        Level::ERROR,
+                        module_path!(),
+                        Some(&task.id),
+                        Text::new(
+                            "log.task.cleanup_failed",
+                            &[
+                                ("task", task.name.clone().into()),
+                                ("error", Text::from_error(&error).into()),
+                            ],
+                        ),
+                    );
+                }
+            }
         } else {
             self.state.update_runtime(&task.id, |runtime| {
-                runtime.skip_step("cleanup", "未启用旧版清理");
+                runtime.skip_step("cleanup", Text::new("step.skip.cleanup.disabled", &[]));
             });
         }
 
         if task.restart && !suppress_restart {
             self.state.update_runtime(&task.id, |runtime| {
                 runtime.phase = TaskPhase::Restarting;
-                runtime.start_step("restart", "准备调用 MCSM 重启实例");
+                runtime.start_step("restart", Text::new("step.restart.running", &[]));
             });
             let mode = task.restart_mode(config.mcsm.restart_mode);
-            tracing::info!(
-                task_id = %task.id,
-                mode = mode.as_str(),
-                "触发 MCSM 实例重启"
+            self.state.logs.emit(
+                Level::INFO,
+                module_path!(),
+                Some(&task.id),
+                Text::new(
+                    "log.task.restart_triggered",
+                    &[
+                        ("task", task.name.clone().into()),
+                        ("mode", mode.as_str().into()),
+                    ],
+                ),
             );
-            match mcsm.restart_instance(task, mode).await {
-                Ok(()) => {
-                    tracing::info!(task_id = %task.id, "实例重启指令已发送");
-                    self.record_deployment(
-                        task,
-                        &latest_version,
-                        &latest_asset,
-                        &upload,
-                        &download.sha256,
-                        false,
-                    )
-                    .await;
-                }
-                Err(error) => {
-                    tracing::error!(
-                        task_id = %task.id,
-                        error = %format!("{error:#}"),
-                        "文件已部署，但实例重启失败"
-                    );
-                    return Err(anyhow!("文件已部署，但实例重启失败: {error}"));
-                }
+            if let Err(error) = mcsm.restart_instance(task, mode).await {
+                let detail = Text::new(
+                    "err.task.restart_failed",
+                    &[("error", error.to_text().into())],
+                );
+                self.state.logs.emit(
+                    Level::ERROR,
+                    module_path!(),
+                    Some(&task.id),
+                    Text::new(
+                        "log.task.restart_failed",
+                        &[
+                            ("task", task.name.clone().into()),
+                            ("error", detail.clone().into()),
+                        ],
+                    ),
+                );
+                return Err(anyhow!(detail));
             }
+            self.state.logs.emit(
+                Level::INFO,
+                module_path!(),
+                Some(&task.id),
+                Text::new(
+                    "log.task.restart_sent",
+                    &[("task", task.name.clone().into())],
+                ),
+            );
         } else if suppress_restart {
-            self.record_deployment(
-                task,
-                &latest_version,
-                &latest_asset,
-                &upload,
-                &download.sha256,
-                true,
-            )
-            .await;
             self.state.update_runtime(&task.id, |runtime| {
-                runtime.skip_step("restart", "已跳过逐任务重启，等待统一重启");
+                runtime.skip_step("restart", Text::new("step.skip.restart.deferred", &[]));
             });
-            tracing::info!(
-                task_id = %task.id,
-                "文件更新完成，已跳过逐任务重启，等待统一重启"
+            self.state.logs.emit(
+                Level::INFO,
+                module_path!(),
+                Some(&task.id),
+                Text::new(
+                    "log.task.restart_deferred",
+                    &[("task", task.name.clone().into())],
+                ),
             );
         } else {
-            self.record_deployment(
-                task,
-                &latest_version,
-                &latest_asset,
-                &upload,
-                &download.sha256,
-                false,
-            )
-            .await;
             self.state.update_runtime(&task.id, |runtime| {
-                runtime.skip_step("restart", "任务未启用自动重启");
+                runtime.skip_step("restart", Text::new("step.skip.restart.disabled", &[]));
             });
-            tracing::info!(task_id = %task.id, "任务已关闭自动重启，文件更新完成");
+            self.state.logs.emit(
+                Level::INFO,
+                module_path!(),
+                Some(&task.id),
+                Text::new(
+                    "log.task.restart_disabled",
+                    &[("task", task.name.clone().into())],
+                ),
+            );
         }
 
         self.state.update_runtime(&task.id, |runtime| {
             runtime.phase = TaskPhase::Success;
             runtime.progress = None;
-            runtime.current_detail = Some("部署完成".to_string());
+            runtime.current_detail = Some(Text::new("step.deployed", &[]));
         });
-        tracing::info!(
-            task_id = %task.id,
-            version = %latest_version,
-            "任务完成：版本已部署"
+        self.state.logs.emit(
+            Level::INFO,
+            module_path!(),
+            Some(&task.id),
+            Text::new(
+                "log.task.done",
+                &[
+                    ("task", task.name.clone().into()),
+                    ("version", latest_version.clone().into()),
+                ],
+            ),
         );
         Ok(())
     }
@@ -867,6 +1326,7 @@ impl Engine {
         &self,
         task: &TaskConfig,
         latest_version: &str,
+        version_key: &str,
         latest_asset: &str,
         upload: &UploadOutcome,
         sha256: &str,
@@ -874,9 +1334,10 @@ impl Engine {
     ) {
         self.state.update_runtime(&task.id, |runtime| {
             if upload.uploaded_path == upload.final_path {
-                runtime.skip_step("rename", "目标保留上传文件名，无需重命名");
+                runtime.skip_step("rename", Text::new("step.skip.rename.kept", &[]));
             }
             runtime.current_version = Some(latest_version.to_string());
+            runtime.version_key = Some(version_key.to_string());
             runtime.deployed_asset = Some(latest_asset.to_string());
             runtime.deployed_remote_path = Some(upload.final_path.clone());
             runtime.last_updated_at = Some(now_ms());
@@ -886,7 +1347,18 @@ impl Engine {
             runtime.restart_deferred = restart_deferred;
         });
         if let Err(error) = self.state.persist().await {
-            tracing::warn!(task_id = %task.id, error = %error, "部署成功但状态持久化失败");
+            self.state.logs.emit(
+                Level::WARN,
+                module_path!(),
+                Some(&task.id),
+                Text::new(
+                    "log.task.persist_failed",
+                    &[
+                        ("task", task.name.clone().into()),
+                        ("error", Text::from_error(&error).into()),
+                    ],
+                ),
+            );
         }
     }
 
@@ -941,26 +1413,42 @@ impl Engine {
         }
 
         if to_delete.is_empty() {
-            tracing::info!(
-                task_id = %task.id,
-                dir = %dir,
-                "没有发现需要清理的旧版远程文件"
+            self.state.logs.emit(
+                Level::INFO,
+                module_path!(),
+                Some(&task.id),
+                Text::new(
+                    "log.task.cleanup_none_found",
+                    &[
+                        ("task", task.name.clone().into()),
+                        ("dir", dir.clone().into()),
+                    ],
+                ),
             );
             return Ok(Vec::new());
         }
         let max_files = self.state.config_snapshot().mcsm.cleanup_max_files.max(1);
         if to_delete.len() as u64 > max_files {
-            bail!(
-                "清理将删除 {} 个文件，超过 mcsm.cleanup_max_files={} 上限，已中止；请缩小 cleanup_regex 或手工处理",
-                to_delete.len(),
-                max_files
-            );
+            bail!(Text::new(
+                "err.task.cleanup_too_many",
+                &[
+                    ("count", to_delete.len().to_string().into()),
+                    ("max", max_files.to_string().into()),
+                ],
+            ));
         }
-        tracing::info!(
-            task_id = %task.id,
-            dir = %dir,
-            files = ?to_delete,
-            "删除旧版远程文件后再上传新版"
+        self.state.logs.emit(
+            Level::INFO,
+            module_path!(),
+            Some(&task.id),
+            Text::new(
+                "log.task.cleanup_delete",
+                &[
+                    ("task", task.name.clone().into()),
+                    ("dir", dir.clone().into()),
+                    ("files", to_delete.join(", ").into()),
+                ],
+            ),
         );
         mcsm.delete_files(&task.mcsm_daemon_id, &task.mcsm_instance_uuid, &to_delete)
             .await?;

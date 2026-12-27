@@ -1,62 +1,38 @@
-# =============================================================================
 # Rust build output
-# =============================================================================
 /target/
-**/*.rs.bk
-*.pdb
 *.profraw
 *.profdata
 lcov.info
 /coverage/
 
-# Local release staging / bundled assets
+# Release staging
 /dist/
 /build/
-/Release-Assets/
 /zig-out/
 /.zig-cache/
 
-# =============================================================================
-# Runtime data and secrets
-# =============================================================================
+# Runtime data and secrets (config.toml is the tracked, credential-free sample)
 /data/
-*.toml.tmp
-*.log
-# 仓库保留一份不含真实凭据的示例配置；本地真实配置用 config.local.toml
-!/config.toml
 /config.local.toml
 /config.*.toml
-# 仓库保留一份不含真实 sub 的 authuser.json 占位示例
-!/authuser.json
-*.json.tmp
+*.toml.tmp
 *.bak
+*.log
 .env
 .env.*
-!.env.example
+!/config.toml
 
-# =============================================================================
-# Editors / IDEs
-# =============================================================================
+# Local testing
+/tmp/
+/.tmp/
+
+# Editors and operating systems
 /.idea/
 /.vs/
 /.vscode/
 *.iml
 *.swp
 *~
-
-# =============================================================================
-# Operating-system files
-# =============================================================================
 .DS_Store
 Thumbs.db
 desktop.ini
-
-# =============================================================================
-# Local testing / diagnostics
-# =============================================================================
-/tmp/
-/.tmp/
-/screenshots/
-/.edge-headless*/
-/.edge-profile/
-/.acl-reports/
